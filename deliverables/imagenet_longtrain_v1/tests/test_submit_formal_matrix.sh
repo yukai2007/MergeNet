@@ -23,7 +23,11 @@ fail() {
   exit 1
 }
 
-dry_output=$(bash "${SUBMITTER}" 2>&1) || fail 'default dry-run failed'
+# The enclosing preflight necessarily exports the real ImageNet/output paths.
+# A default submitter dry-run must still exercise its portable placeholders,
+# so isolate this contract check from caller-owned launch paths.
+dry_output=$(env -u DATA_DIR -u OUTPUT_DIR bash "${SUBMITTER}" 2>&1) \
+  || fail 'default dry-run failed'
 dry_count=$(grep -c '^\[matrix-submit\]\[DRY-RUN\]' <<< "${dry_output}")
 [[ "${dry_count}" -eq 10 ]] || fail "dry-run printed ${dry_count}, expected 10 commands"
 grep -Fq '/path/to/imagenet' <<< "${dry_output}" \
