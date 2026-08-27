@@ -7,7 +7,7 @@ from timm import create_model
 # Import registers the delivered model factory with timm.
 import opentome.models.mergenet.model  # noqa: F401
 import opentome.timm.dtem as dtem_module
-from opentome.timm.dtem import DTEMAttention
+from opentome.timm.dtem import DTEMAttention, build_dtem_eval_group_indices
 
 
 def main():
@@ -25,7 +25,10 @@ def main():
         img_size=32,
         patch_size=8,
         num_classes=10,
-        dtem_window_size=2,
+        dtem_window_size=0,
+        dtem_spatial_radius=3.0,
+        dtem_spatial_metric="euclidean",
+        dtem_spatial_backend="sparse",
         dtem_feat_dim=16,
         dtem_train_grouping="random_per_sample",
         dtem_eval_grouping="alternating_per_layer_fast",
@@ -43,6 +46,10 @@ def main():
             "canonical mergenet_small_cls must use LocalBlock + DTEMMergeOnly, "
             "not the legacy DTEMAttention compatibility path"
         )
+    if model.local._tome_info.get("dtem_spatial_radius") != 3.0:
+        raise AssertionError("model smoke did not construct the canonical true-2D radius")
+    if model.local._tome_info.get("dtem_spatial_backend") != "sparse":
+        raise AssertionError("model smoke did not construct the sparse spatial backend")
 
     # Historical canonical results use unbiased LocalBlock attention. Make the
     # separation executable: canonical forward must remain healthy even if the
@@ -61,6 +68,8 @@ def main():
         raise AssertionError(f"unexpected logits shape: {tuple(logits.shape)}")
     if aux.get("retained_tokens") != 8:
         raise AssertionError(f"unexpected retained-token count: {aux.get('retained_tokens')}")
+    if model.local._tome_info.get("assign_layout") != "spatial_sparse":
+        raise AssertionError("canonical forward did not execute sparse spatial DTEM matching")
     if not torch.isfinite(loss):
         raise AssertionError(f"non-finite training loss: {loss.item()}")
     loss.backward()
@@ -85,9 +94,36 @@ def main():
     with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.float16):
         first, first_aux = model(images)
         second, second_aux = model(images)
-    if not torch.equal(first, second):
-        max_abs = (first.float() - second.float()).abs().max().item()
-        raise AssertionError(f"deterministic eval grouping drifted: max_abs={max_abs}")
+    # The grouping contract is discrete and must be bitwise stable.  Check it
+    # directly instead of conflating it with bitwise reproducibility of
+    # FlashAttention/Triton FP16 reductions, which can differ by one ULP across
+    # otherwise identical launches on A100.
+    for layer_index in range(2):
+        group_a_1, group_b_1 = build_dtem_eval_group_indices(
+            n_tokens=16,
+            batch_size=2,
+            device=images.device,
+            mode="alternating_per_layer_fast",
+            seed=0,
+            layer_index=layer_index,
+        )
+        group_a_2, group_b_2 = build_dtem_eval_group_indices(
+            n_tokens=16,
+            batch_size=2,
+            device=images.device,
+            mode="alternating_per_layer_fast",
+            seed=0,
+            layer_index=layer_index,
+        )
+        if not torch.equal(group_a_1, group_a_2) or not torch.equal(group_b_1, group_b_2):
+            raise AssertionError(f"deterministic eval grouping drifted at layer {layer_index}")
+
+    max_abs = (first.float() - second.float()).abs().max().item()
+    if max_abs > 5.0e-4:
+        raise AssertionError(
+            "repeated FP16 eval drift exceeded the audited one-ULP envelope: "
+            f"max_abs={max_abs}"
+        )
     if first_aux["retained_tokens"] != 8 or second_aux["retained_tokens"] != 8:
         raise AssertionError("eval retained-token metadata drifted")
 

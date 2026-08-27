@@ -8,7 +8,8 @@ LAUNCHER="${ROOT_DIR}/scripts/train_imagenet_300e.sh"
 PRETRAIN_LAUNCHER="${ROOT_DIR}/scripts/pretrain_imagenet_300e.sh"
 PREFLIGHT="${ROOT_DIR}/scripts/preflight_imagenet.sh"
 GPU_VISIBILITY_HELPER="${ROOT_DIR}/scripts/gpu_visibility.sh"
-CONFIG="${ROOT_DIR}/configs/mergenet_lambda4.yaml"
+CONFIG="${ROOT_DIR}/configs/ablations/mn_l2_flat_w8.yaml"
+CANONICAL_CONFIG="${ROOT_DIR}/configs/mergenet_l2_spatial_r3.yaml"
 TMP_BASE="${TMPDIR:-/tmp}"
 TEST_TMP=$(mktemp -d "${TMP_BASE%/}/mergenet-launcher-guards.XXXXXX")
 
@@ -33,7 +34,7 @@ invoke_launcher_with_state() {
   OUTPUT_DIR="${TEST_TMP}/outputs" \
   RUN_NAME="${run_name}" \
   GPUS= \
-  NPROC_PER_NODE=2 \
+  NPROC_PER_NODE=4 \
   GLOBAL_BATCH=1024 \
   MAX_MICRO_BATCH=64 \
   BATCH_SIZE= \
@@ -71,7 +72,7 @@ invoke_pretrain_launcher() {
   OUTPUT_DIR="${TEST_TMP}/outputs" \
   RUN_NAME=paper_pretrain_guard_test \
   GPUS= \
-  NPROC_PER_NODE=2 \
+  NPROC_PER_NODE=4 \
   GLOBAL_BATCH=1024 \
   MAX_MICRO_BATCH=64 \
   BATCH_SIZE= \
@@ -88,9 +89,9 @@ invoke_pretrain_launcher() {
 
 pretrain_output=$(invoke_pretrain_launcher --lr 2.5e-4 --prefetcher 2>&1) \
   || fail 'canonical paper-scale pretraining wrapper failed its dry run'
-grep -Fq "[launcher] config=${CONFIG}" <<< "${pretrain_output}" \
-  || fail 'pretraining wrapper did not select the canonical lambda4 protocol'
-grep -Fq 'workers=2, batch/GPU=64, update_freq=8, effective_global_batch=1024' \
+grep -Fq "config=${CANONICAL_CONFIG}" <<< "${pretrain_output}" \
+  || fail 'pretraining wrapper did not select the canonical true-2D R3 protocol'
+grep -Fq 'batch/GPU=64, update_freq=4, effective_global_batch=1024' \
   <<< "${pretrain_output}" \
   || fail 'pretraining wrapper did not preserve the paper-scale global-batch protocol'
 grep -q -- '--lr 2.5e-4 --prefetcher' <<< "${pretrain_output}" \
@@ -194,8 +195,15 @@ malformed_lr_output=''
 if malformed_lr_output=$(invoke_launcher --lr not-a-number 2>&1); then
   fail 'malformed --lr value was accepted'
 fi
-grep -q -- '--lr requires a non-negative numeric value' <<< "${malformed_lr_output}" \
+grep -q -- '--lr requires a positive numeric value' <<< "${malformed_lr_output}" \
   || fail "malformed --lr failed for the wrong reason: ${malformed_lr_output}"
+
+zero_lr_output=''
+if zero_lr_output=$(invoke_launcher --lr 0e-5 2>&1); then
+  fail 'zero-valued scientific-notation --lr was accepted'
+fi
+grep -q -- '--lr requires a positive numeric value' <<< "${zero_lr_output}" \
+  || fail "zero-valued --lr failed for the wrong reason: ${zero_lr_output}"
 
 # ALLOW_EXISTING_RUN_DIR is a narrow exception for launcher logs, never for
 # checkpoints, model artifacts, arbitrary files, symlinks, or directories.
@@ -215,7 +223,7 @@ log_without_allow_output=''
 if log_without_allow_output=$(invoke_launcher_with_state log_without_allow none 0 2>&1); then
   fail 'a non-empty log-only directory was accepted without ALLOW_EXISTING_RUN_DIR=1'
 fi
-grep -q 'only log-only directories may be reused with ALLOW_EXISTING_RUN_DIR=1' \
+grep -q 'set ALLOW_EXISTING_RUN_DIR=1 only after inspection' \
   <<< "${log_without_allow_output}" \
   || fail "log-only directory failed for the wrong reason: ${log_without_allow_output}"
 

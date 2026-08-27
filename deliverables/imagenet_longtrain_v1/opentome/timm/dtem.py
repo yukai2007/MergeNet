@@ -3,6 +3,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import contextlib
+import math
+import operator
 from timm.layers import Mlp, DropPath, use_fused_attn
 from timm.models.vision_transformer import VisionTransformer, LayerScale
 from timm.models.vision_transformer import Attention as TimmAttention
@@ -20,6 +22,13 @@ from opentome.tome.tome import (
 from opentome.timm import Attention, Block
 from opentome.timm.bias_local_attn import biased_local_attention
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # pragma: no cover - exercised by the dependency-free fallback
+    triton = None
+    tl = None
+
 
 DTEM_EVAL_GROUPING_MODES = (
     "alternating",
@@ -32,6 +41,1018 @@ DTEM_TRAIN_GROUPING_MODES = (
     "random_per_sample",
     *DTEM_EVAL_GROUPING_MODES,
 )
+
+
+DTEM_SPATIAL_METRICS = ("euclidean",)
+DTEM_SPATIAL_BACKENDS = ("dense", "sparse")
+
+
+def build_patch_spatial_adjacency(
+    grid_size,
+    radius,
+    metric="euclidean",
+    device=None,
+):
+    """Return the allowed patch-pair matrix for a true 2-D distance radius.
+
+    ``radius`` is measured between patch centres in patch-grid units.  This is
+    deliberately separate from DTEM's historical ``window_size``, which is a
+    one-dimensional window after row-major flattening.
+    """
+    if not isinstance(grid_size, (tuple, list, torch.Size)) or len(grid_size) != 2:
+        raise ValueError(f"grid_size must be a (height, width) pair, got {grid_size!r}")
+    if any(isinstance(value, bool) for value in grid_size):
+        raise ValueError(f"grid_size values must be integers, got {grid_size!r}")
+    try:
+        grid_h, grid_w = (operator.index(grid_size[0]), operator.index(grid_size[1]))
+    except TypeError as exc:
+        raise ValueError(
+            f"grid_size values must be integers, got {grid_size!r}"
+        ) from exc
+    if grid_h <= 0 or grid_w <= 0:
+        raise ValueError(f"grid_size values must be positive, got {(grid_h, grid_w)!r}")
+    if isinstance(radius, bool):
+        raise ValueError("radius must be a positive finite number, not bool")
+    radius = float(radius)
+    if not math.isfinite(radius) or radius <= 0:
+        raise ValueError(f"radius must be a positive finite number, got {radius!r}")
+    if metric not in DTEM_SPATIAL_METRICS:
+        raise ValueError(
+            f"Unsupported DTEM spatial metric {metric!r}; expected one of "
+            f"{DTEM_SPATIAL_METRICS}"
+        )
+
+    patch_index = torch.arange(grid_h * grid_w, device=device, dtype=torch.long)
+    rows = torch.div(patch_index, grid_w, rounding_mode="floor")
+    cols = patch_index.remainder(grid_w)
+    delta_row = rows[:, None] - rows[None, :]
+    delta_col = cols[:, None] - cols[None, :]
+    # Squared Euclidean distance avoids a sqrt and makes the inclusive boundary
+    # exact for integer radii.
+    return delta_row.square() + delta_col.square() <= radius * radius
+
+
+def adjacency_to_padded_neighbors(adjacency):
+    """Convert a square adjacency matrix to a row-major padded neighbor list.
+
+    The returned ``indices`` and ``valid`` tensors both have shape ``[P, K]``,
+    where ``K`` is the largest neighborhood in the grid.  Valid neighbors stay
+    in ascending patch-index order.  That order matches the subsequence of the
+    dense implementation because DTEM sorts each receiver partition by its
+    absolute token index before scoring.
+    """
+    if not isinstance(adjacency, torch.Tensor) or adjacency.ndim != 2:
+        raise ValueError("adjacency must be a rank-2 tensor")
+    if adjacency.shape[0] != adjacency.shape[1] or adjacency.shape[0] <= 0:
+        raise ValueError(f"adjacency must be non-empty and square, got {adjacency.shape}")
+    if adjacency.dtype != torch.bool:
+        raise ValueError(f"adjacency must have bool dtype, got {adjacency.dtype}")
+
+    counts = adjacency.sum(dim=-1, dtype=torch.long)
+    max_neighbors = int(counts.max().item())
+    if max_neighbors <= 0:
+        raise ValueError("every patch must have at least one spatial neighbor")
+
+    rows, cols = adjacency.nonzero(as_tuple=True)
+    row_starts = counts.cumsum(dim=0) - counts
+    slots = torch.arange(rows.numel(), device=adjacency.device) - torch.repeat_interleave(
+        row_starts, counts
+    )
+    indices = torch.zeros(
+        adjacency.shape[0], max_neighbors, device=adjacency.device, dtype=torch.long
+    )
+    valid = torch.zeros_like(indices, dtype=torch.bool)
+    indices[rows, slots] = cols
+    valid[rows, slots] = True
+    return indices, valid
+
+
+def build_patch_spatial_neighbors(
+    grid_size,
+    radius,
+    metric="euclidean",
+    device=None,
+):
+    """Build the padded local-neighborhood representation of a 2-D radius."""
+    adjacency = build_patch_spatial_adjacency(
+        grid_size=grid_size,
+        radius=radius,
+        metric=metric,
+        device=device,
+    )
+    return adjacency_to_padded_neighbors(adjacency)
+
+
+def gather_patch_spatial_neighbors(
+    neighbor_patch_indices,
+    neighbor_patch_valid,
+    a_orig_idx,
+    b_orig_idx,
+    num_prefix_tokens=1,
+    *,
+    receivers_are_sorted=False,
+    validate=True,
+):
+    """Map static patch neighborhoods to a batch's receiver-slot indices.
+
+    Unlike :func:`gather_patch_spatial_mask`, this never creates a donor by
+    receiver matrix.  It builds a ``[B, Na, K]`` index list, with ``K`` bounded
+    by the number of grid points inside the 2-D radius, and a matching validity
+    mask.  Invalid entries use receiver slot zero only as a safe gather target;
+    callers must keep them masked with the returned boolean tensor.
+    """
+    if (
+        not isinstance(neighbor_patch_indices, torch.Tensor)
+        or not isinstance(neighbor_patch_valid, torch.Tensor)
+        or neighbor_patch_indices.ndim != 2
+        or neighbor_patch_valid.ndim != 2
+        or neighbor_patch_indices.shape != neighbor_patch_valid.shape
+    ):
+        raise ValueError("neighbor indices and validity must share shape [P, K]")
+    if neighbor_patch_indices.shape[0] <= 0 or neighbor_patch_indices.shape[1] <= 0:
+        raise ValueError("neighbor table must be non-empty")
+    if neighbor_patch_indices.dtype != torch.long:
+        raise ValueError("neighbor_patch_indices must have torch.long dtype")
+    if neighbor_patch_valid.dtype != torch.bool:
+        raise ValueError("neighbor_patch_valid must have torch.bool dtype")
+    if not isinstance(a_orig_idx, torch.Tensor) or not isinstance(b_orig_idx, torch.Tensor):
+        raise TypeError("a_orig_idx and b_orig_idx must be tensors")
+    if a_orig_idx.ndim != 2 or b_orig_idx.ndim != 2:
+        raise ValueError("a_orig_idx and b_orig_idx must both have shape [B, N]")
+    if a_orig_idx.shape[0] != b_orig_idx.shape[0]:
+        raise ValueError("a_orig_idx and b_orig_idx must have the same batch size")
+    devices = {
+        neighbor_patch_indices.device,
+        neighbor_patch_valid.device,
+        a_orig_idx.device,
+        b_orig_idx.device,
+    }
+    if len(devices) != 1:
+        raise ValueError("neighbor tables and token indices must be on the same device")
+    if isinstance(num_prefix_tokens, bool):
+        raise ValueError("num_prefix_tokens must be a non-negative integer")
+    try:
+        prefix = operator.index(num_prefix_tokens)
+    except TypeError as exc:
+        raise ValueError(
+            "num_prefix_tokens must be a non-negative integer"
+        ) from exc
+    if prefix < 0:
+        raise ValueError("num_prefix_tokens must be a non-negative integer")
+
+    patch_count = neighbor_patch_indices.shape[0]
+    a_patch = a_orig_idx.long() - prefix
+    b_patch = b_orig_idx.long() - prefix
+    if validate:
+        for name, patch_idx in (("a_orig_idx", a_patch), ("b_orig_idx", b_patch)):
+            if patch_idx.numel() and (
+                int(patch_idx.min().item()) < 0
+                or int(patch_idx.max().item()) >= patch_count
+            ):
+                raise ValueError(f"{name} contains a non-patch or out-of-grid token index")
+        if b_patch.numel():
+            sorted_b = b_patch.sort(dim=-1).values
+            if bool((sorted_b[:, 1:] == sorted_b[:, :-1]).any().item()):
+                raise ValueError("b_orig_idx contains duplicate receiver positions")
+
+    batch, num_receivers = b_patch.shape
+    if receivers_are_sorted and num_receivers > 0:
+        # _merge_train sorts receiver slots by absolute patch position. Batched
+        # searchsorted avoids constructing/scattering a [B, P] inverse lookup
+        # and is measurably faster for the formal ImageNet 28x28 (224/p8) grid.
+        patch_neighbors = neighbor_patch_indices[a_patch]
+        static_valid = neighbor_patch_valid[a_patch]
+        flat_neighbors = patch_neighbors.flatten(1).contiguous()
+        positions = torch.searchsorted(
+            b_patch.contiguous(), flat_neighbors
+        ).view_as(patch_neighbors)
+        safe_positions = positions.clamp_max(num_receivers - 1)
+        found = b_patch.gather(
+            dim=1, index=safe_positions.flatten(1)
+        ).view_as(patch_neighbors).eq(patch_neighbors)
+        receiver_valid = static_valid & positions.lt(num_receivers) & found
+        return safe_positions, receiver_valid
+
+    receiver_lookup = torch.full(
+        (batch, patch_count), -1, device=b_patch.device, dtype=torch.long
+    )
+    receiver_slots = torch.arange(
+        num_receivers, device=b_patch.device, dtype=torch.long
+    ).unsqueeze(0).expand(batch, -1)
+    receiver_lookup.scatter_(dim=1, index=b_patch, src=receiver_slots)
+
+    patch_neighbors = neighbor_patch_indices[a_patch]
+    static_valid = neighbor_patch_valid[a_patch]
+    receiver_indices = receiver_lookup.gather(
+        dim=1, index=patch_neighbors.flatten(1)
+    ).view_as(patch_neighbors)
+    receiver_valid = static_valid & receiver_indices.ge(0)
+    return receiver_indices.clamp_min(0), receiver_valid
+
+
+def densify_sparse_assignment(
+    assignment,
+    receiver_indices,
+    receiver_valid,
+    num_receivers,
+):
+    """Reference/debug conversion from a narrow assignment to a dense matrix."""
+    if assignment.ndim != 3:
+        raise ValueError("assignment must have shape [B, Na, K]")
+    if receiver_indices.shape != assignment.shape or receiver_valid.shape != assignment.shape:
+        raise ValueError("receiver indices/validity must match assignment shape")
+    if receiver_indices.dtype != torch.long or receiver_valid.dtype != torch.bool:
+        raise ValueError("receiver indices must be long and validity must be bool")
+    if isinstance(num_receivers, bool):
+        raise ValueError("num_receivers must be a positive integer")
+    try:
+        num_receivers = operator.index(num_receivers)
+    except TypeError as exc:
+        raise ValueError("num_receivers must be a positive integer") from exc
+    if num_receivers <= 0:
+        raise ValueError("num_receivers must be a positive integer")
+    if receiver_indices.numel() and int(receiver_indices.max().item()) >= num_receivers:
+        raise ValueError("receiver index is out of range")
+    dense = assignment.new_zeros(*assignment.shape[:2], num_receivers)
+    dense.scatter_add_(
+        dim=-1,
+        index=receiver_indices,
+        src=assignment * receiver_valid.to(assignment.dtype),
+    )
+    return dense
+
+
+if triton is not None:
+    @triton.jit
+    def _sparse_neighbor_dot_forward_kernel(
+        a_ptr,
+        b_ptr,
+        receiver_ptr,
+        valid_ptr,
+        output_ptr,
+        total_edges,
+        num_donors: tl.constexpr,
+        num_receivers: tl.constexpr,
+        neighbors: tl.constexpr,
+        channels: tl.constexpr,
+        BLOCK_EDGES: tl.constexpr,
+        BLOCK_CHANNELS: tl.constexpr,
+    ):
+        edge = tl.program_id(0) * BLOCK_EDGES + tl.arange(0, BLOCK_EDGES)
+        in_bounds = edge < total_edges
+        batch = edge // (num_donors * neighbors)
+        donor = (edge % (num_donors * neighbors)) // neighbors
+        receiver = tl.load(receiver_ptr + edge, mask=in_bounds, other=0)
+        edge_valid = in_bounds & tl.load(valid_ptr + edge, mask=in_bounds, other=0)
+        channel = tl.arange(0, BLOCK_CHANNELS)
+        channel_valid = channel < channels
+        matrix_mask = edge_valid[:, None] & channel_valid[None, :]
+        a_offset = (batch * num_donors + donor)[:, None] * channels + channel[None, :]
+        b_offset = (batch * num_receivers + receiver)[:, None] * channels + channel[None, :]
+        a_value = tl.load(a_ptr + a_offset, mask=matrix_mask, other=0.0)
+        b_value = tl.load(b_ptr + b_offset, mask=matrix_mask, other=0.0)
+        score = tl.sum(a_value * b_value, axis=1)
+        tl.store(output_ptr + edge, score, mask=in_bounds)
+
+
+    @triton.jit
+    def _sparse_neighbor_dot_backward_kernel(
+        a_ptr,
+        b_ptr,
+        receiver_ptr,
+        valid_ptr,
+        grad_score_ptr,
+        grad_a_ptr,
+        grad_b_ptr,
+        total_edges,
+        num_donors: tl.constexpr,
+        num_receivers: tl.constexpr,
+        neighbors: tl.constexpr,
+        channels: tl.constexpr,
+        BLOCK_EDGES: tl.constexpr,
+        BLOCK_CHANNELS: tl.constexpr,
+    ):
+        edge = tl.program_id(0) * BLOCK_EDGES + tl.arange(0, BLOCK_EDGES)
+        in_bounds = edge < total_edges
+        batch = edge // (num_donors * neighbors)
+        donor = (edge % (num_donors * neighbors)) // neighbors
+        receiver = tl.load(receiver_ptr + edge, mask=in_bounds, other=0)
+        edge_valid = in_bounds & tl.load(valid_ptr + edge, mask=in_bounds, other=0)
+        grad_score = tl.load(grad_score_ptr + edge, mask=edge_valid, other=0.0)
+        channel = tl.arange(0, BLOCK_CHANNELS)
+        channel_valid = channel < channels
+        matrix_mask = edge_valid[:, None] & channel_valid[None, :]
+        a_offset = (batch * num_donors + donor)[:, None] * channels + channel[None, :]
+        b_offset = (batch * num_receivers + receiver)[:, None] * channels + channel[None, :]
+        a_value = tl.load(a_ptr + a_offset, mask=matrix_mask, other=0.0)
+        b_value = tl.load(b_ptr + b_offset, mask=matrix_mask, other=0.0)
+        tl.atomic_add(
+            grad_a_ptr + a_offset,
+            grad_score[:, None] * b_value,
+            mask=matrix_mask,
+        )
+        tl.atomic_add(
+            grad_b_ptr + b_offset,
+            grad_score[:, None] * a_value,
+            mask=matrix_mask,
+        )
+
+
+    @triton.jit
+    def _sparse_spatial_score_forward_kernel(
+        a_ptr,
+        b_ptr,
+        neighbor_patch_ptr,
+        neighbor_valid_ptr,
+        donor_patch_ptr,
+        receiver_patch_ptr,
+        score_ptr,
+        receiver_index_ptr,
+        receiver_valid_ptr,
+        total_edges,
+        num_donors: tl.constexpr,
+        num_receivers: tl.constexpr,
+        neighbors: tl.constexpr,
+        channels: tl.constexpr,
+        BINARY_STEPS: tl.constexpr,
+        BLOCK_EDGES: tl.constexpr,
+        BLOCK_CHANNELS: tl.constexpr,
+    ):
+        edge = tl.program_id(0) * BLOCK_EDGES + tl.arange(0, BLOCK_EDGES)
+        in_bounds = edge < total_edges
+        batch = edge // (num_donors * neighbors)
+        donor = (edge % (num_donors * neighbors)) // neighbors
+        neighbor_slot = edge % neighbors
+        donor_patch = tl.load(
+            donor_patch_ptr + batch * num_donors + donor,
+            mask=in_bounds,
+            other=0,
+        )
+        table_offset = donor_patch * neighbors + neighbor_slot
+        neighbor_patch = tl.load(
+            neighbor_patch_ptr + table_offset, mask=in_bounds, other=0
+        )
+        static_valid = in_bounds & tl.load(
+            neighbor_valid_ptr + table_offset, mask=in_bounds, other=0
+        )
+
+        # b_orig_idx is sorted by _merge_train. Find the receiver slot for the
+        # static neighbor in-register, fusing mapping and indexed dot-product
+        # into one kernel without a [B, P] lookup or candidate-index gather.
+        lower = tl.zeros((BLOCK_EDGES,), dtype=tl.int32)
+        upper = tl.full((BLOCK_EDGES,), num_receivers, dtype=tl.int32)
+        for _ in range(BINARY_STEPS):
+            middle = (lower + upper) // 2
+            safe_middle = tl.minimum(middle, num_receivers - 1)
+            middle_patch = tl.load(
+                receiver_patch_ptr + batch * num_receivers + safe_middle,
+                mask=static_valid,
+                other=num_receivers,
+            )
+            move_right = middle_patch < neighbor_patch
+            lower = tl.where(move_right, middle + 1, lower)
+            upper = tl.where(move_right, upper, middle)
+
+        safe_receiver = tl.minimum(lower, num_receivers - 1)
+        matched_patch = tl.load(
+            receiver_patch_ptr + batch * num_receivers + safe_receiver,
+            mask=static_valid,
+            other=-1,
+        )
+        edge_valid = static_valid & (lower < num_receivers) & (matched_patch == neighbor_patch)
+        channel = tl.arange(0, BLOCK_CHANNELS)
+        channel_valid = channel < channels
+        matrix_mask = edge_valid[:, None] & channel_valid[None, :]
+        a_offset = (batch * num_donors + donor)[:, None] * channels + channel[None, :]
+        b_offset = (batch * num_receivers + safe_receiver)[:, None] * channels + channel[None, :]
+        a_value = tl.load(a_ptr + a_offset, mask=matrix_mask, other=0.0)
+        b_value = tl.load(b_ptr + b_offset, mask=matrix_mask, other=0.0)
+        score = tl.sum(a_value * b_value, axis=1)
+        tl.store(score_ptr + edge, score, mask=in_bounds)
+        tl.store(receiver_index_ptr + edge, safe_receiver, mask=in_bounds)
+        tl.store(receiver_valid_ptr + edge, edge_valid, mask=in_bounds)
+
+
+    @triton.jit
+    def _sparse_transport_forward_kernel(
+        assignment_ptr,
+        value_ptr,
+        receiver_ptr,
+        valid_ptr,
+        output_ptr,
+        total_edges,
+        num_donors: tl.constexpr,
+        num_receivers: tl.constexpr,
+        neighbors: tl.constexpr,
+        channels: tl.constexpr,
+        BLOCK_EDGES: tl.constexpr,
+        BLOCK_CHANNELS: tl.constexpr,
+    ):
+        edge = tl.program_id(0) * BLOCK_EDGES + tl.arange(0, BLOCK_EDGES)
+        in_bounds = edge < total_edges
+        batch = edge // (num_donors * neighbors)
+        donor = (edge % (num_donors * neighbors)) // neighbors
+        receiver = tl.load(receiver_ptr + edge, mask=in_bounds, other=0)
+        edge_valid = in_bounds & tl.load(valid_ptr + edge, mask=in_bounds, other=0)
+        weight = tl.load(assignment_ptr + edge, mask=edge_valid, other=0.0)
+        channel = tl.arange(0, BLOCK_CHANNELS)
+        channel_valid = channel < channels
+        matrix_mask = edge_valid[:, None] & channel_valid[None, :]
+        value_offset = (batch * num_donors + donor)[:, None] * channels + channel[None, :]
+        output_offset = (batch * num_receivers + receiver)[:, None] * channels + channel[None, :]
+        value = tl.load(value_ptr + value_offset, mask=matrix_mask, other=0.0)
+        tl.atomic_add(
+            output_ptr + output_offset,
+            weight[:, None] * value,
+            mask=matrix_mask,
+        )
+
+
+    @triton.jit
+    def _sparse_transport_backward_kernel(
+        assignment_ptr,
+        value_ptr,
+        receiver_ptr,
+        valid_ptr,
+        grad_output_ptr,
+        grad_assignment_ptr,
+        grad_value_ptr,
+        total_edges,
+        num_donors: tl.constexpr,
+        num_receivers: tl.constexpr,
+        neighbors: tl.constexpr,
+        channels: tl.constexpr,
+        BLOCK_EDGES: tl.constexpr,
+        BLOCK_CHANNELS: tl.constexpr,
+    ):
+        edge = tl.program_id(0) * BLOCK_EDGES + tl.arange(0, BLOCK_EDGES)
+        in_bounds = edge < total_edges
+        batch = edge // (num_donors * neighbors)
+        donor = (edge % (num_donors * neighbors)) // neighbors
+        receiver = tl.load(receiver_ptr + edge, mask=in_bounds, other=0)
+        edge_valid = in_bounds & tl.load(valid_ptr + edge, mask=in_bounds, other=0)
+        weight = tl.load(assignment_ptr + edge, mask=edge_valid, other=0.0)
+        channel = tl.arange(0, BLOCK_CHANNELS)
+        channel_valid = channel < channels
+        matrix_mask = edge_valid[:, None] & channel_valid[None, :]
+        value_offset = (batch * num_donors + donor)[:, None] * channels + channel[None, :]
+        output_offset = (batch * num_receivers + receiver)[:, None] * channels + channel[None, :]
+        value = tl.load(value_ptr + value_offset, mask=matrix_mask, other=0.0)
+        grad_output = tl.load(
+            grad_output_ptr + output_offset, mask=matrix_mask, other=0.0
+        )
+        grad_weight = tl.sum(value * grad_output, axis=1)
+        tl.store(grad_assignment_ptr + edge, grad_weight, mask=in_bounds)
+        tl.atomic_add(
+            grad_value_ptr + value_offset,
+            weight[:, None] * grad_output,
+            mask=matrix_mask,
+        )
+
+
+def _can_use_triton_sparse_dot(a, b, receiver_indices, receiver_valid):
+    return (
+        triton is not None
+        and a.is_cuda
+        # Triton's CUDA backend does not provide bf16 atomic_add on the
+        # supported deployment stack; bf16 uses the portable fallback.
+        and a.dtype in (torch.float16, torch.float32)
+        and a.is_contiguous()
+        and b.is_contiguous()
+        and receiver_indices.is_contiguous()
+        and receiver_valid.is_contiguous()
+    )
+
+
+def _launch_triton_sparse_dot(a, b, receiver_indices, receiver_valid):
+    batch, num_donors, channels = a.shape
+    num_receivers = b.shape[1]
+    neighbors = receiver_indices.shape[-1]
+    total_edges = receiver_indices.numel()
+    scores = torch.empty(receiver_indices.shape, device=a.device, dtype=a.dtype)
+    # A tile of 64 edges amortizes program overhead at the ImageNet 28x28 / R3
+    # geometry while keeping a 64-channel metric tile within A100 registers.
+    block_edges = 64
+    block_channels = triton.next_power_of_2(channels)
+    _sparse_neighbor_dot_forward_kernel[(triton.cdiv(total_edges, block_edges),)](
+        a,
+        b,
+        receiver_indices,
+        receiver_valid,
+        scores,
+        total_edges,
+        num_donors,
+        num_receivers,
+        neighbors,
+        channels,
+        BLOCK_EDGES=block_edges,
+        BLOCK_CHANNELS=block_channels,
+    )
+    return scores
+
+
+def _launch_triton_sparse_spatial_score(
+    a,
+    b,
+    neighbor_patch_indices,
+    neighbor_patch_valid,
+    donor_patch_indices,
+    receiver_patch_indices,
+):
+    batch, num_donors, channels = a.shape
+    num_receivers = b.shape[1]
+    neighbors = neighbor_patch_indices.shape[-1]
+    total_edges = batch * num_donors * neighbors
+    shape = (batch, num_donors, neighbors)
+    scores = torch.empty(shape, device=a.device, dtype=a.dtype)
+    receiver_indices = torch.empty(shape, device=a.device, dtype=torch.long)
+    receiver_valid = torch.empty(shape, device=a.device, dtype=torch.bool)
+    block_edges = 64
+    block_channels = triton.next_power_of_2(channels)
+    # One more comparison is required when num_receivers is an exact power of
+    # two (e.g. 8 receivers); int.bit_length gives that safe fixed trip count.
+    binary_steps = max(num_receivers.bit_length(), 1)
+    _sparse_spatial_score_forward_kernel[(triton.cdiv(total_edges, block_edges),)](
+        a,
+        b,
+        neighbor_patch_indices,
+        neighbor_patch_valid,
+        donor_patch_indices,
+        receiver_patch_indices,
+        scores,
+        receiver_indices,
+        receiver_valid,
+        total_edges,
+        num_donors,
+        num_receivers,
+        neighbors,
+        channels,
+        BINARY_STEPS=binary_steps,
+        BLOCK_EDGES=block_edges,
+        BLOCK_CHANNELS=block_channels,
+    )
+    return scores, receiver_indices, receiver_valid
+
+
+class _SparseNeighborDot(torch.autograd.Function):
+    """Autograd wrapper for exact indexed donor/receiver dot products.
+
+    The PyTorch implementation is intentionally the portable reference.  It is
+    kept in a custom Function so the large ``[B, Na, K, C]`` gathered tensor is
+    not retained by autograd; backward recomputes it and scatters gradients.
+    """
+
+    @staticmethod
+    def forward(ctx, a, b, receiver_indices, receiver_valid):
+        if a.ndim != 3 or b.ndim != 3:
+            raise ValueError("a and b must have shape [B, N, C]")
+        if a.shape[0] != b.shape[0] or a.shape[-1] != b.shape[-1]:
+            raise ValueError("a and b batch/channel dimensions must match")
+        expected = (a.shape[0], a.shape[1])
+        if receiver_indices.shape[:2] != expected or receiver_valid.shape != receiver_indices.shape:
+            raise ValueError("receiver neighbor tensors must have shape [B, Na, K]")
+        if receiver_indices.dtype != torch.long or receiver_valid.dtype != torch.bool:
+            raise ValueError("receiver indices must be long and validity must be bool")
+        if receiver_indices.device != a.device or receiver_valid.device != a.device or b.device != a.device:
+            raise ValueError("all sparse scorer inputs must share a device")
+        use_triton = _can_use_triton_sparse_dot(
+            a, b, receiver_indices, receiver_valid
+        )
+        if use_triton:
+            scores = _launch_triton_sparse_dot(
+                a, b, receiver_indices, receiver_valid
+            )
+        else:
+            batch_index = torch.arange(a.shape[0], device=a.device)[:, None, None]
+            candidates = b[batch_index, receiver_indices]
+            scores = (a.unsqueeze(2) * candidates).sum(dim=-1)
+            scores = scores * receiver_valid.to(scores.dtype)
+        ctx.use_triton = use_triton
+        ctx.save_for_backward(a, b, receiver_indices, receiver_valid)
+        return scores
+
+    @staticmethod
+    def backward(ctx, grad_scores):
+        a, b, receiver_indices, receiver_valid = ctx.saved_tensors
+        if ctx.use_triton:
+            grad_scores = grad_scores.contiguous()
+            batch, num_donors, channels = a.shape
+            num_receivers = b.shape[1]
+            neighbors = receiver_indices.shape[-1]
+            total_edges = receiver_indices.numel()
+            grad_a = torch.zeros_like(a)
+            grad_b = torch.zeros_like(b)
+            # Backward performs two atomic reductions per edge/channel. Small
+            # edge tiles reduce intra-program address contention.
+            block_edges = 4
+            block_channels = triton.next_power_of_2(channels)
+            _sparse_neighbor_dot_backward_kernel[(triton.cdiv(total_edges, block_edges),)](
+                a,
+                b,
+                receiver_indices,
+                receiver_valid,
+                grad_scores,
+                grad_a,
+                grad_b,
+                total_edges,
+                num_donors,
+                num_receivers,
+                neighbors,
+                channels,
+                BLOCK_EDGES=block_edges,
+                BLOCK_CHANNELS=block_channels,
+            )
+        else:
+            grad_scores = grad_scores * receiver_valid.to(grad_scores.dtype)
+            batch_index = torch.arange(a.shape[0], device=a.device)[:, None, None]
+            candidates = b[batch_index, receiver_indices]
+            grad_a = (grad_scores.unsqueeze(-1) * candidates).sum(dim=2)
+            grad_b = torch.zeros_like(b)
+            contribution = grad_scores.unsqueeze(-1) * a.unsqueeze(2)
+            grad_b.scatter_add_(
+                dim=1,
+                index=receiver_indices.flatten(1).unsqueeze(-1).expand(-1, -1, b.shape[-1]),
+                src=contribution.flatten(1, 2),
+            )
+        return grad_a, grad_b, None, None
+
+
+def sparse_neighbor_dot(a, b, receiver_indices, receiver_valid):
+    """Compute only the indexed spatial-neighborhood similarities."""
+    if (
+        not torch.is_grad_enabled()
+        and _can_use_triton_sparse_dot(a, b, receiver_indices, receiver_valid)
+    ):
+        return _launch_triton_sparse_dot(a, b, receiver_indices, receiver_valid)
+    return _SparseNeighborDot.apply(a, b, receiver_indices, receiver_valid)
+
+
+def _can_use_triton_sparse_spatial_score(
+    a,
+    b,
+    neighbor_patch_indices,
+    neighbor_patch_valid,
+    donor_patch_indices,
+    receiver_patch_indices,
+):
+    return (
+        triton is not None
+        and a.is_cuda
+        and a.dtype in (torch.float16, torch.float32)
+        and all(
+            tensor.is_contiguous()
+            for tensor in (
+                a,
+                b,
+                neighbor_patch_indices,
+                neighbor_patch_valid,
+                donor_patch_indices,
+                receiver_patch_indices,
+            )
+        )
+    )
+
+
+class _SparseSpatialScore(torch.autograd.Function):
+    """Fused sorted-receiver mapping and sparse dot-product on CUDA."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        a,
+        b,
+        neighbor_patch_indices,
+        neighbor_patch_valid,
+        donor_patch_indices,
+        receiver_patch_indices,
+    ):
+        use_triton = _can_use_triton_sparse_spatial_score(
+            a,
+            b,
+            neighbor_patch_indices,
+            neighbor_patch_valid,
+            donor_patch_indices,
+            receiver_patch_indices,
+        )
+        if use_triton:
+            scores, receiver_indices, receiver_valid = (
+                _launch_triton_sparse_spatial_score(
+                    a,
+                    b,
+                    neighbor_patch_indices,
+                    neighbor_patch_valid,
+                    donor_patch_indices,
+                    receiver_patch_indices,
+                )
+            )
+        else:
+            receiver_indices, receiver_valid = gather_patch_spatial_neighbors(
+                neighbor_patch_indices,
+                neighbor_patch_valid,
+                donor_patch_indices,
+                receiver_patch_indices,
+                num_prefix_tokens=0,
+                receivers_are_sorted=True,
+                validate=False,
+            )
+            batch_index = torch.arange(a.shape[0], device=a.device)[:, None, None]
+            candidates = b[batch_index, receiver_indices]
+            scores = (a.unsqueeze(2) * candidates).sum(dim=-1)
+            scores = scores * receiver_valid.to(scores.dtype)
+        ctx.use_triton = use_triton
+        ctx.save_for_backward(a, b, receiver_indices, receiver_valid)
+        ctx.mark_non_differentiable(receiver_indices, receiver_valid)
+        return scores, receiver_indices, receiver_valid
+
+    @staticmethod
+    def backward(ctx, grad_scores, _grad_indices, _grad_valid):
+        a, b, receiver_indices, receiver_valid = ctx.saved_tensors
+        if ctx.use_triton:
+            grad_scores = grad_scores.contiguous()
+            batch, num_donors, channels = a.shape
+            num_receivers = b.shape[1]
+            neighbors = receiver_indices.shape[-1]
+            total_edges = receiver_indices.numel()
+            grad_a = torch.zeros_like(a)
+            grad_b = torch.zeros_like(b)
+            block_edges = 4
+            block_channels = triton.next_power_of_2(channels)
+            _sparse_neighbor_dot_backward_kernel[(triton.cdiv(total_edges, block_edges),)](
+                a,
+                b,
+                receiver_indices,
+                receiver_valid,
+                grad_scores,
+                grad_a,
+                grad_b,
+                total_edges,
+                num_donors,
+                num_receivers,
+                neighbors,
+                channels,
+                BLOCK_EDGES=block_edges,
+                BLOCK_CHANNELS=block_channels,
+            )
+        else:
+            grad_scores = grad_scores * receiver_valid.to(grad_scores.dtype)
+            batch_index = torch.arange(a.shape[0], device=a.device)[:, None, None]
+            candidates = b[batch_index, receiver_indices]
+            grad_a = (grad_scores.unsqueeze(-1) * candidates).sum(dim=2)
+            grad_b = torch.zeros_like(b)
+            contribution = grad_scores.unsqueeze(-1) * a.unsqueeze(2)
+            grad_b.scatter_add_(
+                dim=1,
+                index=receiver_indices.flatten(1).unsqueeze(-1).expand(
+                    -1, -1, b.shape[-1]
+                ),
+                src=contribution.flatten(1, 2),
+            )
+        return grad_a, grad_b, None, None, None, None
+
+
+def sparse_spatial_score(
+    a,
+    b,
+    neighbor_patch_indices,
+    neighbor_patch_valid,
+    donor_patch_indices,
+    receiver_patch_indices,
+):
+    """Return sparse scores and receiver slots for sorted DTEM partitions."""
+    if (
+        not torch.is_grad_enabled()
+        and _can_use_triton_sparse_spatial_score(
+            a,
+            b,
+            neighbor_patch_indices,
+            neighbor_patch_valid,
+            donor_patch_indices,
+            receiver_patch_indices,
+        )
+    ):
+        return _launch_triton_sparse_spatial_score(
+            a,
+            b,
+            neighbor_patch_indices,
+            neighbor_patch_valid,
+            donor_patch_indices,
+            receiver_patch_indices,
+        )
+    return _SparseSpatialScore.apply(
+        a,
+        b,
+        neighbor_patch_indices,
+        neighbor_patch_valid,
+        donor_patch_indices,
+        receiver_patch_indices,
+    )
+
+
+def _can_use_triton_sparse_transport(
+    assignment, values, receiver_indices, receiver_valid
+):
+    return (
+        triton is not None
+        and assignment.is_cuda
+        and assignment.dtype in (torch.float16, torch.float32)
+        and values.dtype == assignment.dtype
+        and all(
+            tensor.is_contiguous()
+            for tensor in (assignment, values, receiver_indices, receiver_valid)
+        )
+    )
+
+
+def _launch_triton_sparse_transport(
+    assignment, values, receiver_indices, receiver_valid, num_receivers
+):
+    batch, num_donors, neighbors = assignment.shape
+    channels = values.shape[-1]
+    total_edges = assignment.numel()
+    output = values.new_zeros(batch, num_receivers, channels)
+    # The scalar mass path is launch-bound, while the 384-channel feature path
+    # is register/atomic-bound. Use separate tiles for the two formal calls.
+    block_edges = 128 if channels <= 4 else 8
+    block_channels = triton.next_power_of_2(channels)
+    _sparse_transport_forward_kernel[(triton.cdiv(total_edges, block_edges),)](
+        assignment,
+        values,
+        receiver_indices,
+        receiver_valid,
+        output,
+        total_edges,
+        num_donors,
+        num_receivers,
+        neighbors,
+        channels,
+        BLOCK_EDGES=block_edges,
+        BLOCK_CHANNELS=block_channels,
+    )
+    return output
+
+
+class _SparseTransport(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx, assignment, values, receiver_indices, receiver_valid, num_receivers
+    ):
+        num_receivers = int(num_receivers)
+        use_triton = _can_use_triton_sparse_transport(
+            assignment, values, receiver_indices, receiver_valid
+        )
+        if use_triton:
+            output = _launch_triton_sparse_transport(
+                assignment,
+                values,
+                receiver_indices,
+                receiver_valid,
+                num_receivers,
+            )
+        else:
+            contribution = (
+                assignment.unsqueeze(-1)
+                * values.unsqueeze(2)
+                * receiver_valid.unsqueeze(-1).to(values.dtype)
+            )
+            output = values.new_zeros(
+                assignment.shape[0], num_receivers, values.shape[-1]
+            )
+            output.scatter_add_(
+                dim=1,
+                index=receiver_indices.flatten(1).unsqueeze(-1).expand(
+                    -1, -1, values.shape[-1]
+                ),
+                src=contribution.flatten(1, 2),
+            )
+        ctx.use_triton = use_triton
+        ctx.num_receivers = num_receivers
+        ctx.save_for_backward(
+            assignment, values, receiver_indices, receiver_valid
+        )
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        assignment, values, receiver_indices, receiver_valid = ctx.saved_tensors
+        if ctx.use_triton:
+            grad_output = grad_output.contiguous()
+            batch, num_donors, neighbors = assignment.shape
+            channels = values.shape[-1]
+            total_edges = assignment.numel()
+            grad_assignment = torch.empty_like(assignment)
+            grad_values = torch.zeros_like(values)
+            block_edges = 128 if channels <= 4 else 8
+            block_channels = triton.next_power_of_2(channels)
+            _sparse_transport_backward_kernel[(triton.cdiv(total_edges, block_edges),)](
+                assignment,
+                values,
+                receiver_indices,
+                receiver_valid,
+                grad_output,
+                grad_assignment,
+                grad_values,
+                total_edges,
+                num_donors,
+                ctx.num_receivers,
+                neighbors,
+                channels,
+                BLOCK_EDGES=block_edges,
+                BLOCK_CHANNELS=block_channels,
+            )
+        else:
+            batch_index = torch.arange(
+                assignment.shape[0], device=assignment.device
+            )[:, None, None]
+            gathered_grad = grad_output[batch_index, receiver_indices]
+            gathered_grad = gathered_grad * receiver_valid.unsqueeze(-1).to(
+                gathered_grad.dtype
+            )
+            grad_assignment = (gathered_grad * values.unsqueeze(2)).sum(dim=-1)
+            grad_values = (
+                gathered_grad * assignment.unsqueeze(-1)
+            ).sum(dim=2)
+        return grad_assignment, grad_values, None, None, None
+
+
+def sparse_weighted_transport(
+    assignment, values, receiver_indices, receiver_valid, num_receivers
+):
+    """Scatter weighted donor values without materializing [B, Na, K, C]."""
+    if (
+        not torch.is_grad_enabled()
+        and _can_use_triton_sparse_transport(
+            assignment, values, receiver_indices, receiver_valid
+        )
+    ):
+        return _launch_triton_sparse_transport(
+            assignment,
+            values,
+            receiver_indices,
+            receiver_valid,
+            int(num_receivers),
+        )
+    return _SparseTransport.apply(
+        assignment,
+        values,
+        receiver_indices,
+        receiver_valid,
+        int(num_receivers),
+    )
+
+
+def gather_patch_spatial_mask(
+    adjacency,
+    a_orig_idx,
+    b_orig_idx,
+    num_prefix_tokens=1,
+    *,
+    validate=True,
+):
+    """Gather a batched donor/receiver mask from a patch adjacency matrix.
+
+    ``a_orig_idx`` and ``b_orig_idx`` are absolute token-slot indices and thus
+    include any CLS/prefix offset.  DTEM soft merge keeps every local token slot,
+    so these coordinates remain stable across local merge layers.
+    """
+    if not isinstance(adjacency, torch.Tensor) or adjacency.ndim != 2:
+        raise ValueError("adjacency must be a rank-2 tensor")
+    if adjacency.shape[0] != adjacency.shape[1] or adjacency.shape[0] <= 0:
+        raise ValueError(f"adjacency must be non-empty and square, got {adjacency.shape}")
+    if adjacency.dtype != torch.bool:
+        raise ValueError(f"adjacency must have bool dtype, got {adjacency.dtype}")
+    if not isinstance(a_orig_idx, torch.Tensor) or not isinstance(b_orig_idx, torch.Tensor):
+        raise TypeError("a_orig_idx and b_orig_idx must be tensors")
+    if a_orig_idx.ndim != 2 or b_orig_idx.ndim != 2:
+        raise ValueError("a_orig_idx and b_orig_idx must both have shape [B, N]")
+    if a_orig_idx.shape[0] != b_orig_idx.shape[0]:
+        raise ValueError("a_orig_idx and b_orig_idx must have the same batch size")
+    if adjacency.device != a_orig_idx.device or adjacency.device != b_orig_idx.device:
+        raise ValueError("adjacency and token indices must be on the same device")
+    if isinstance(num_prefix_tokens, bool):
+        raise ValueError("num_prefix_tokens must be a non-negative integer")
+    try:
+        prefix = operator.index(num_prefix_tokens)
+    except TypeError as exc:
+        raise ValueError(
+            "num_prefix_tokens must be a non-negative integer"
+        ) from exc
+    if prefix < 0:
+        raise ValueError("num_prefix_tokens must be a non-negative integer")
+    a_patch = a_orig_idx.long() - prefix
+    b_patch = b_orig_idx.long() - prefix
+
+    if validate:
+        patch_count = adjacency.shape[0]
+        if a_patch.numel() and (
+            int(a_patch.min().item()) < 0 or int(a_patch.max().item()) >= patch_count
+        ):
+            raise ValueError("a_orig_idx contains a non-patch or out-of-grid token index")
+        if b_patch.numel() and (
+            int(b_patch.min().item()) < 0 or int(b_patch.max().item()) >= patch_count
+        ):
+            raise ValueError("b_orig_idx contains a non-patch or out-of-grid token index")
+
+    return adjacency[a_patch.unsqueeze(-1), b_patch.unsqueeze(-2)]
 
 
 def build_dtem_eval_group_indices(
@@ -380,7 +1401,8 @@ class DTEMBlock(Block):
         a_orig_idx: (B, Na) - a tokens 的原始位置索引
         b_orig_idx: (B, Nb) - b tokens 的原始位置索引
         返回 assign:
-            - 全局模式 (window_size <= 0): (B, Na, Nb)
+            - 全局 dense 模式 (window_size <= 0): (B, Na, Nb)
+            - 2-D spatial sparse 模式: (B, Na, K), K 为 padded 邻域宽度
             - 局部窗口模式 (window_size > 0): (B, Na, 2*window_size+1) 狭长矩阵
         """
         EPSILON = torch.finfo(torch.float32).eps
@@ -390,27 +1412,138 @@ class DTEMBlock(Block):
 
         window_size = self._tome_info.get("window_size")
         if window_size is None or window_size <= 0:
-            scores = a @ b.transpose(-1, -2)
-            _idx = scores.argsort(dim=-1, descending=True)
-            _x = scores.gather(dim=-1, index=_idx)
-            _x = _x / (self._tome_info.get("tau1", 1.0))
-            if self._tome_info.get("use_softkmax")==False:
+            spatial_radius = self._tome_info.get("dtem_spatial_radius")
+            # Missing backend means a historical R3 checkpoint/config. Those
+            # runs used dense score-then-mask, so fail backward-compatibly to
+            # dense; new sparse campaigns opt in explicitly.
+            spatial_backend = self._tome_info.get("dtem_spatial_backend", "dense")
+            if spatial_backend not in DTEM_SPATIAL_BACKENDS:
+                raise RuntimeError(
+                    f"Unsupported DTEM spatial backend {spatial_backend!r}; "
+                    f"expected one of {DTEM_SPATIAL_BACKENDS}"
+                )
+            allowed = None
+            valid_row = None
+            sparse_spatial = spatial_radius is not None and spatial_backend == "sparse"
+            if spatial_radius is not None:
+                if a_orig_idx is None or b_orig_idx is None:
+                    raise RuntimeError(
+                        "DTEM spatial masking requires absolute donor/receiver token indices"
+                    )
+                if sparse_spatial:
+                    neighbor_indices = self._tome_info.get("spatial_neighbor_indices")
+                    neighbor_valid = self._tome_info.get("spatial_neighbor_valid")
+                    if neighbor_indices is None or neighbor_valid is None:
+                        raise RuntimeError(
+                            "sparse DTEM spatial scoring is enabled but the neighbor "
+                            "table is unavailable"
+                        )
+                    prefix = self._tome_info.get("num_prefix_tokens", 1)
+                    scores, receiver_indices, allowed = sparse_spatial_score(
+                        a,
+                        b,
+                        neighbor_indices,
+                        neighbor_valid,
+                        a_orig_idx.long() - prefix,
+                        b_orig_idx.long() - prefix,
+                    )
+                    self._tome_info["assign_layout"] = "spatial_sparse"
+                    self._tome_info["assign_b_indices"] = receiver_indices
+                    self._tome_info["assign_valid_mask"] = allowed
+                else:
+                    adjacency = self._tome_info.get("spatial_adjacency")
+                    if adjacency is None:
+                        raise RuntimeError(
+                            "dense DTEM spatial scoring is enabled but spatial_adjacency "
+                            "is unavailable"
+                        )
+                    scores = a @ b.transpose(-1, -2)
+                    allowed = gather_patch_spatial_mask(
+                        adjacency,
+                        a_orig_idx,
+                        b_orig_idx,
+                        num_prefix_tokens=self._tome_info.get("num_prefix_tokens", 1),
+                        validate=False,
+                    )
+                    self._tome_info["assign_layout"] = "dense"
+                valid_row = allowed.any(dim=-1)
+                enough_rows = valid_row.sum(dim=-1) >= int(k)
+                message = (
+                    "DTEM spatial radius leaves fewer eligible donor rows than the "
+                    f"required merge budget k={int(k)}; radius={spatial_radius}, "
+                    f"grid={self._tome_info.get('patch_grid_size')}"
+                )
+                if hasattr(torch, "_assert_async"):
+                    torch._assert_async(enough_rows.all(), message)
+                elif not bool(enough_rows.all().item()):
+                    raise RuntimeError(message)
+            else:
+                scores = a @ b.transpose(-1, -2)
+                self._tome_info["assign_layout"] = "dense"
+
+            tau1 = self._tome_info.get("tau1", 1.0)
+            if self._tome_info.get("use_softkmax") is not False:
+                # Sorting is a pure permutation for the soft-top-k formulation:
+                # row energy and row-wise softmax are permutation invariant.  Work
+                # directly on the dense score matrix to avoid a large argsort/index
+                # tensor in the no-window experiments.
+                logits = scores / tau1
+                if allowed is not None:
+                    logits = logits.masked_fill(~allowed, -torch.inf)
+                    safe_logits = torch.where(
+                        valid_row.unsqueeze(-1), logits, torch.zeros_like(logits)
+                    )
+                    # Compute empty rows from finite placeholders. Taking
+                    # logsumexp over an all--inf row produces a NaN backward
+                    # even if a later torch.where zeros the forward value.
+                    row_energy = torch.logsumexp(safe_logits, dim=-1).exp()
+                    row_energy = torch.where(valid_row, row_energy, torch.zeros_like(row_energy))
+                    row_khot = ThreTopK(row_energy, k, self._tome_info["tau2"])
+                    row_khot = row_khot * valid_row.to(row_khot.dtype)
+                    probabilities = F.softmax(safe_logits, dim=-1)
+                    probabilities = probabilities * allowed.to(probabilities.dtype)
+                    khot = probabilities * row_khot.unsqueeze(-1)
+                else:
+                    row_energy = torch.logsumexp(logits, dim=-1).exp()
+                    row_khot = ThreTopK(row_energy, k, self._tome_info["tau2"])
+                    khot = F.softmax(logits, dim=-1) * row_khot.unsqueeze(-1)
+
+                tmp = torch.clamp(khot.sum(dim=-1, keepdim=True).detach() - 1, min=0.) + 1.
+                nkhot = (khot / tmp).to(scores.dtype)
+                assign = nkhot
+            else:
+                _idx = scores.argsort(dim=-1, descending=True)
+                _x = scores.gather(dim=-1, index=_idx) / tau1
+                sorted_allowed = None
+                if allowed is not None:
+                    sorted_allowed = allowed.gather(dim=-1, index=_idx)
+                    _x = _x.masked_fill(~sorted_allowed, -torch.inf)
+                    sample_has_candidate = sorted_allowed.flatten(1).any(dim=-1)
+                    safe_x = torch.where(
+                        sample_has_candidate[:, None, None], _x, torch.zeros_like(_x)
+                    )
+                else:
+                    safe_x = _x
                 khot = torch.zeros_like(_x)
-                _x_iter = _x.clone()  # Clone to avoid inplace modification
+                _x_iter = safe_x.clone()  # Clone to avoid inplace modification
                 for _ in range(k):
-                    onehot_approx = F.softmax(_x_iter.view(B, -1) * self._tome_info.get("tau2", 30.0), dim=-1).view(B, Na, Nb)
+                    # The sparse spatial score width is K rather than Nb. Use
+                    # the actual score shape so the non-softkmax compatibility
+                    # path remains dense-reference equivalent for K != Nb.
+                    onehot_approx = F.softmax(
+                        _x_iter.view(B, -1)
+                        * self._tome_info.get("tau2", 30.0),
+                        dim=-1,
+                    ).view_as(_x_iter)
+                    if sorted_allowed is not None:
+                        onehot_approx = onehot_approx * sorted_allowed.to(onehot_approx.dtype)
                     khot += onehot_approx
                     khot_mask = torch.clamp(1 - onehot_approx.sum(dim=-1, keepdim=True), min=EPSILON)
                     _x_iter = _x_iter + torch.log(khot_mask)
-            else:
-                _x_energy = torch.logsumexp(_x, dim=-1).exp()
-                row_khot = ThreTopK(_x_energy, k, self._tome_info["tau2"])
-                khot = F.softmax(_x, dim=-1) * row_khot.unsqueeze(-1)
 
-            tmp = torch.clamp(khot.sum(dim=-1, keepdim=True).detach() - 1, min=0.) + 1.
-            nkhot = khot / tmp
-            nkhot = nkhot.to(scores.dtype)
-            assign = torch.zeros_like(scores).scatter_reduce(-1, _idx, nkhot, reduce='sum')
+                tmp = torch.clamp(khot.sum(dim=-1, keepdim=True).detach() - 1, min=0.) + 1.
+                nkhot = (khot / tmp).to(scores.dtype)
+                assign = torch.zeros_like(scores).scatter_reduce(-1, _idx, nkhot, reduce='sum')
         else:
             # 某些情况下 Na 与 Nb 可能相差 1（例如边界填充后 unfold），先对齐长度避免广播错误
             if Na != Nb:
@@ -470,6 +1603,7 @@ class DTEMBlock(Block):
             # Store original indices for physical locality check
             self._tome_info['assign_a_orig_idx'] = a_orig_idx  # (B, Na) or None
             self._tome_info['assign_b_orig_idx'] = b_orig_idx  # (B, Nb) or None
+            self._tome_info["assign_layout"] = "flat_window"
         # These diagnostics are not consumed by MergeNet. Each ``.item()``
         # forces a device synchronization, so keep them behind an explicit
         # compatibility flag instead of stalling every local layer.
@@ -690,25 +1824,36 @@ class DTEMBlock(Block):
                                     a_orig_idx=a_idx_sorted,
                                     b_orig_idx=b_idx_sorted)
 
-        # Handle narrow matrix case for local window
+        # Both the historical flat window and the true 2-D sparse scorer return
+        # a narrow assignment plus receiver indices.  Keep that representation
+        # through transport/source tracing; densifying here would forfeit the
+        # scorer's memory and latency gains.
         window_size = self._tome_info.get("window_size")
-        if window_size is not None and window_size > 0:
-            # assign is (B, Na, 2*window_size+1), need to scatter to (B, Nb, Na)
+        assign_layout = self._tome_info.get("assign_layout", "dense")
+        narrow_assignment = assign_layout in ("flat_window", "spatial_sparse")
+        if narrow_assignment:
             B_cur, Na_cur = assign.shape[0], assign.shape[1]
             Nb_cur = xb.shape[1]
             C_cur = xa.shape[-1]
 
-            # Get stored b_indices and valid_mask
-            b_indices = self._tome_info['assign_b_indices']  # (1, Na, 2*window_size+1)
-            valid_mask = self._tome_info['assign_valid_mask']  # (1, Na, 2*window_size+1)
+            # ``b_indices`` is [1, Na, K] for the flat window and [B, Na, K]
+            # for sample-dependent sparse spatial neighborhoods.
+            b_indices = self._tome_info['assign_b_indices']
+            valid_mask = self._tome_info['assign_valid_mask']
 
             # Get original indices for physical locality check
             a_orig_idx = self._tome_info.get('assign_a_orig_idx')  # (B, Na) or None
             b_orig_idx = self._tome_info.get('assign_b_orig_idx')  # (B, Nb) or None
 
-            # Compute physical locality mask if original indices are provided
+            # The flat-index window needs its legacy second physical-distance
+            # check. Spatial neighborhoods were constructed directly from the
+            # exact 2-D adjacency, so their validity mask is already final.
             physical_mask = valid_mask.clone()  # Start with valid_mask
-            if a_orig_idx is not None and b_orig_idx is not None:
+            if (
+                assign_layout == "flat_window"
+                and a_orig_idx is not None
+                and b_orig_idx is not None
+            ):
                 # For each a[i], check if |a_orig_idx[i] - b_orig_idx[b_indices[i,j]]| <= window_size
                 # NOTE: a_orig_idx and b_orig_idx may have been aligned in _select if Na != Nb
                 # So their shape[1] may be min(Na, Nb), not the original Na/Nb
@@ -757,44 +1902,61 @@ class DTEMBlock(Block):
 
             # Compute weighted xa: (B, Na, C)
             weighted_xa = wa[..., None] * xa  # (B, Na, C)
+            if assign_layout == "spatial_sparse":
+                # Fused indexed scatter: never materialize the prohibitive
+                # [B, Na, K, C_embed] contribution tensor (about 0.55 GiB for
+                # one fp16 MN-L2 layer at B=64, 224/p8, R3).
+                xb_contrib = sparse_weighted_transport(
+                    assign,
+                    weighted_xa,
+                    b_indices_clamped,
+                    valid_mask,
+                    Nb_cur,
+                )
+                wb_contrib = sparse_weighted_transport(
+                    assign,
+                    wa.unsqueeze(-1),
+                    b_indices_clamped,
+                    valid_mask,
+                    Nb_cur,
+                ).squeeze(-1)
+                xb = wb[..., None] * xb + xb_contrib
+                wb = wb + wb_contrib
+            else:
+                # Historical flat-window compatibility path.
+                assign_expanded = assign.unsqueeze(-1)
+                weighted_xa_expanded = weighted_xa.unsqueeze(2)
+                contribution = assign_expanded * weighted_xa_expanded
+                b_indices_expanded = b_indices_clamped.expand(
+                    B_cur, -1, -1
+                ).unsqueeze(-1).expand(-1, -1, -1, C_cur)
+                xb_contrib = torch.zeros(
+                    B_cur, Nb_cur, C_cur, device=xb.device, dtype=xb.dtype
+                )
+                xb_contrib.scatter_add_(
+                    dim=1,
+                    index=b_indices_expanded.reshape(B_cur, -1, C_cur),
+                    src=contribution.reshape(B_cur, -1, C_cur),
+                )
+                xb = wb[..., None] * xb + xb_contrib
 
-            # For each b token, accumulate from corresponding a tokens in window
-            # We need to scatter assign.transpose(-1, -2) @ weighted_xa
-            # assign: (B, Na, 2*window_size+1)
-            # weighted_xa: (B, Na, C)
-
-            # Expand assign for broadcasting with xa
-            assign_expanded = assign.unsqueeze(-1)  # (B, Na, 2*window_size+1, 1)
-            weighted_xa_expanded = weighted_xa.unsqueeze(2)  # (B, Na, 1, C)
-            contribution = assign_expanded * weighted_xa_expanded  # (B, Na, 2*window_size+1, C)
-
-            # Scatter contributions to xb
-            # For scatter_add on dim=1, index shape must match src shape
-            b_indices_expanded = b_indices_clamped.expand(B_cur, -1, -1).unsqueeze(-1).expand(-1, -1, -1, C_cur)  # (B, Na, 2*window_size+1, C)
-            xb_contrib = torch.zeros(B_cur, Nb_cur, C_cur, device=xb.device, dtype=xb.dtype)
-
-            # Reshape for scatter: (B, Na*window, C)
-            contribution_flat = contribution.reshape(B_cur, -1, C_cur)  # (B, Na*(2*window_size+1), C)
-            b_indices_flat = b_indices_expanded.reshape(B_cur, -1, C_cur)  # (B, Na*(2*window_size+1), C)
-            xb_contrib.scatter_add_(dim=1, index=b_indices_flat, src=contribution_flat)
-            xb = wb[..., None] * xb + xb_contrib
-
-            # Similar for wb
-            wa_expanded = wa.unsqueeze(2)  # (B, Na, 1)
-            wb_contribution = assign_expanded[..., 0] * wa_expanded  # (B, Na, 2*window_size+1)
-            b_indices_expanded_1d = b_indices_clamped.expand(B_cur, -1, -1)  # (B, Na, 2*window_size+1)
-            wb_contrib = torch.zeros(B_cur, Nb_cur, device=wb.device, dtype=wb.dtype)
-
-            # Reshape for scatter: (B, Na*window)
-            wb_contribution_flat = wb_contribution.reshape(B_cur, -1)  # (B, Na*(2*window_size+1))
-            b_indices_flat_1d = b_indices_expanded_1d.reshape(B_cur, -1)  # (B, Na*(2*window_size+1))
-            wb_contrib.scatter_add_(dim=1, index=b_indices_flat_1d, src=wb_contribution_flat)
-            wb = wb + wb_contrib
+                wa_expanded = wa.unsqueeze(2)
+                wb_contribution = assign_expanded[..., 0] * wa_expanded
+                b_indices_expanded_1d = b_indices_clamped.expand(B_cur, -1, -1)
+                wb_contrib = torch.zeros(
+                    B_cur, Nb_cur, device=wb.device, dtype=wb.dtype
+                )
+                wb_contrib.scatter_add_(
+                    dim=1,
+                    index=b_indices_expanded_1d.reshape(B_cur, -1),
+                    src=wb_contribution.reshape(B_cur, -1),
+                )
+                wb = wb + wb_contrib
 
             # Compute tmp: 1 - sum of assign over last dim
             tmp = 1 - assign.sum(dim=-1)  # (B, Na)
         else:
-            # Global case: assign is (B, Na, Nb)
+            # Dense global/dense-reference spatial case: [B, Na, Nb].
             xb = wb[..., None] * xb + assign.transpose(-1, -2) @ (wa[..., None] * xa)
             wb = wb + (assign.transpose(-1, -2) @ wa[..., None])[..., 0]
             tmp = 1 - assign.sum(dim=-1)
@@ -805,7 +1967,7 @@ class DTEMBlock(Block):
 
         if source_trace_mode == "center":
             with torch.no_grad():
-                if window_size is not None and window_size > 0:
+                if narrow_assignment:
                     center_contribution = assign * (wa_before_merge * center_a).unsqueeze(2)
                     center_b_contrib = torch.zeros(B_cur, Nb_cur, device=device, dtype=torch.float32)
                     center_b_contrib.scatter_add_(
@@ -829,10 +1991,9 @@ class DTEMBlock(Block):
                 width = self._tome_info["source_matrix_width"]
                 center = self._tome_info["source_matrix_center"]
 
-                window_size_check = self._tome_info.get("window_size")
-
-                if window_size_check is not None and window_size_check > 0:
-                    # Local window case: update source_matrix based on assign contributions
+                if narrow_assignment:
+                    # Indexed narrow case: update source_matrix without creating
+                    # a donor-by-receiver assignment.
 
                     # Get stored indices
                     b_indices = self._tome_info['assign_b_indices']  # (1, Na, 2*window_size+1)
