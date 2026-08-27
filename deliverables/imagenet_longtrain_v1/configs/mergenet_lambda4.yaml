@@ -1,3 +1,4 @@
+# LEGACY FLAT-WINDOW ABLATION ONLY. This is not the paper-default true-2D model.
 # CIFAR_RESIZE_FINAL_LAMBDA4_CONFIG:START
 # CIFAR primary performance gate: FAIL; checkpoint parity: PASS; release: NO_GO.
 # ImageNet scale-up recommendation: GO.

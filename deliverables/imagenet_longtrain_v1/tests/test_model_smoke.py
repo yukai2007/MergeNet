@@ -25,7 +25,10 @@ def main():
         img_size=32,
         patch_size=8,
         num_classes=10,
-        dtem_window_size=2,
+        dtem_window_size=0,
+        dtem_spatial_radius=3.0,
+        dtem_spatial_metric="euclidean",
+        dtem_spatial_backend="sparse",
         dtem_feat_dim=16,
         dtem_train_grouping="random_per_sample",
         dtem_eval_grouping="alternating_per_layer_fast",
@@ -43,6 +46,10 @@ def main():
             "canonical mergenet_small_cls must use LocalBlock + DTEMMergeOnly, "
             "not the legacy DTEMAttention compatibility path"
         )
+    if model.local._tome_info.get("dtem_spatial_radius") != 3.0:
+        raise AssertionError("model smoke did not construct the canonical true-2D radius")
+    if model.local._tome_info.get("dtem_spatial_backend") != "sparse":
+        raise AssertionError("model smoke did not construct the sparse spatial backend")
 
     # Historical canonical results use unbiased LocalBlock attention. Make the
     # separation executable: canonical forward must remain healthy even if the
@@ -61,6 +68,8 @@ def main():
         raise AssertionError(f"unexpected logits shape: {tuple(logits.shape)}")
     if aux.get("retained_tokens") != 8:
         raise AssertionError(f"unexpected retained-token count: {aux.get('retained_tokens')}")
+    if model.local._tome_info.get("assign_layout") != "spatial_sparse":
+        raise AssertionError("canonical forward did not execute sparse spatial DTEM matching")
     if not torch.isfinite(loss):
         raise AssertionError(f"non-finite training loss: {loss.item()}")
     loss.backward()

@@ -1,22 +1,175 @@
-# MergeNet ImageNet-1K 300-epoch handoff
+# MergeNet MN-L2-R3: paper training release
 
-This directory is a self-contained training handoff for single-node, multi-GPU ImageNet-1K runs. It contains source code, pinned CV dependencies, three auditable YAML protocols, a canonical paper-scale pretraining entrypoint, a guarded `torchrun` launcher, and preflight tests. It intentionally contains no dataset, checkpoint, training log, or prior experiment output.
+This directory is a self-contained ImageNet-1K training handoff for the
+paper-default MergeNet model. It includes the model, true-grid sparse routing,
+matched baselines, a frozen 300-epoch recipe, preflight checks, and launchers
+for single-node and Slurm multi-node training.
 
-## Readiness and scope
+> **Current status:** CIFAR-100 mechanism experiments are complete; final
+> ImageNet-1K results are pending. Do not cite this repository as a completed
+> ImageNet accuracy or end-to-end speed result.
 
-<!-- CIFAR_RESIZE_FINAL_HANDOFF_BULLET:START -->
-- `configs/mergenet_lambda4.yaml` is the recommended candidate for a controlled ImageNet-1K paper-scale pretraining experiment. It passed 5/6 preregistered resolution-level checks and 2/3 top-level conditions; strict overall remains FAIL because size-256 training throughput was the sole missed sub-check. Checkpoint generic/fast parity passed 30/30.
-<!-- CIFAR_RESIZE_FINAL_HANDOFF_BULLET:END -->
-- `configs/mergenet_lambda2.yaml` is the conservative fallback: p8, 6 local + 6 latent blocks, lambda=2, and local window 16. It retains more tokens and therefore costs more memory/compute.
-- `configs/deit_small_p8_baseline.yaml` is the matched DeiT-S/8 baseline.
+## The released model
 
-<!-- CIFAR_RESIZE_FINAL_HANDOFF_SCOPE:START -->
-证据状态：primary performance **FAIL**，checkpoint parity **PASS**，归档 release **NO_GO**；独立的 ImageNet 实验推进建议为 **GO**。λ4 的 CIFAR 预注册逐尺度子检查为 **5/6**，顶层条件为 **2/3**，严格 overall 门禁仍为 **FAIL**；唯一缺口是 size 256 训练吞吐。两尺度正精度增益和显存收益、320 吞吐 crossover 共同支持把 `configs/mergenet_lambda4.yaml` 推进到受控 ImageNet-1K 论文规模实验。30/30 checkpoint generic/fast 后验为 **PASS**。ImageNet 精度、吞吐和收敛尚未测量；执行 scale-up 时，DeiT baseline 必须按同协议并行长训。 Final CIFAR evidence: [HTML report](../../reports/mergenet_cifar_resize_final_20260814.html) and [aggregate JSON](../../reports/evidence/cifar_resize_20260810/aggregate_results.json).
-<!-- CIFAR_RESIZE_FINAL_HANDOFF_SCOPE:END -->
+MN-L2-R3 is a DeiT-S-scale hybrid vision transformer:
 
-## 1. Environment
+```text
+224×224 image
+  → 28×28 patch grid (patch size 8) + CLS
+  → 6 LocalBlocks, width 384, 6 heads
+  → differentiable DTEM routing on the original patch grid
+       λ=2 fixed budget: 784 → 392 patch carriers
+       Euclidean radius R=3
+       sparse neighbor scorer + fused transport
+  → cross-attention recovery from dense local features
+  → 6 global latent Transformer blocks
+  → CLS classifier
+```
 
-The lock targets Linux x86_64, Python 3.10, Ninja 1.11.1, PyTorch 2.6.0 + CUDA 12.4, and FlashAttention 2.7.4.post1.
+The canonical configuration is
+[`configs/mergenet_l2_spatial_r3.yaml`](configs/mergenet_l2_spatial_r3.yaml).
+The public `mergenet_small_cls` factory has the same R3, patch-8, 6+6 defaults.
+
+```python
+import timm
+import opentome.models.mergenet.model  # registers the factory
+
+model = timm.create_model("mergenet_small_cls", pretrained=False)
+```
+
+### What “true 2-D local” means
+
+After prefix tokens are removed, every patch keeps its original grid slot.
+For a donor `i` and receiver `j`, routing is allowed only when
+
+```text
+||(row_i, col_i) - (row_j, col_j)||₂ ≤ 3.
+```
+
+This eligibility mask is applied **before** donor ranking, selection,
+log-sum-exp, and receiver softmax. A row without a valid receiver remains
+finite and unmerged. If the requested fixed budget cannot be satisfied, the
+implementation fails closed instead of routing outside the radius.
+
+The production `sparse` backend precomputes valid two-dimensional neighbors,
+then computes only indexed scores and uses fused indexed transport during
+forward. Initialization currently derives the padded neighbor table from a
+dense boolean adjacency once; the `dense` backend is separately retained as a
+mathematical forward reference.
+
+`dtem_window_size=0` removes the old one-dimensional flattened-token window.
+It does **not** disable or redefine `local_block_window=16`: LocalBlock
+attention is a separate sequence-local mechanism. Only DTEM merge routing is
+claimed as true-grid 2-D locality in this release.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete data flow.
+
+## Why this design
+
+The core contribution is a geometry-faithful inductive bias for learned soft
+token routing:
+
+1. **Image-native neighborhoods.** Real patch coordinates eliminate
+   row-major wraparound edges introduced by flattened windows.
+2. **Content-aware, fixed-budget routing.** Similarity is still learned per
+   image, while matched variants retain the same number of carrier tokens.
+3. **Hybrid dense-to-latent computation.** Dense early features are compressed
+   before global latent reasoning, with recovery information carried across
+   the transition.
+4. **Auditable sparse execution.** Sparse forward/backward and transport are
+   tested against the dense mathematical reference, including boundaries,
+   rectangular grids, invalid candidates, and checkpoint compatibility.
+
+The evidence supports a **locality/representation-quality** claim. It does not
+yet support claiming that the full model is faster than dense DeiT or global
+MergeNet.
+
+## Controlled baselines
+
+| Configuration | Question it controls |
+|---|---|
+| DeiT-S/8 dense | No-merging anchor under the same 300e recipe |
+| MN-L2 global | Is a spatial constraint necessary? |
+| MN-L2 flat ±8 | Does true grid geometry matter versus row-major proximity? |
+| MN-L2 R1/R2/R3/R4/R8 | Is the result robust to radius choice? |
+| MN-L2 R3 dense | Mathematical reference for the sparse backend |
+| MN-L4 R3 | Second multi-factor setting (4+8, λ4, LocalBlock window 32) |
+
+The preregistered ImageNet matrix has 10 formal runs:
+
+- R3: seeds 42, 43, 44;
+- global: seeds 42, 43, 44;
+- DeiT-S/8 dense: seeds 42, 43, 44;
+- historical flat ±8: seed 42.
+
+The exact configs are in [`configs/formal/`](configs/formal/). The locality
+sweep is in [`configs/ablations/`](configs/ablations/). `R=6` is provided as a
+planned ImageNet ablation; it was not part of the completed CIFAR sweep.
+The root-level `mergenet_lambda2.yaml` and `mergenet_lambda4.yaml` files are
+legacy flat-window artifacts kept only so older reports remain reproducible;
+no release launcher selects them.
+
+External token-reduction methods such as ToMe, PiToMe/MCTF, ALGM, PM-ViT, and
+other spatially aware methods should be compared under their documented
+protocols. This release does not fill in unrun external-baseline numbers.
+
+## Completed mechanism evidence
+
+The completed CIFAR-100 study uses two model/compression settings, five
+resolutions, seed 42, 200 epochs from scratch, no KD, and epoch-199 EMA.
+
+| Routing geometry | Mean top-1 | Δ global | Δ flat ±8 |
+|---|---:|---:|---:|
+| Global | 68.284 | — | -0.903 |
+| Flat-index ±8 | 69.187 | +0.903 | — |
+| 2-D R1 | 68.774 | +0.490 | -0.413 |
+| 2-D R2 | 70.225 | +1.941 | +1.038 |
+| **2-D R3 (preregistered)** | **70.119** | **+1.835** | **+0.932** |
+| 2-D R4 | 70.047 | +1.763 | +0.860 |
+| 2-D R8 | 68.414 | +0.130 | -0.773 |
+
+- R3 beats global in 10/10 cells and flat ±8 in 9/10 cells (one tie).
+- R2–R4 beat global in 30/30 cells, averaging `+1.846 pp`.
+- Flat ±8 permits 11.00–21.62% row-wrap edges across the tested resolutions;
+  those erroneous edges have zero overlap with the R3 neighborhood.
+- Formal routing checks pass 60/60 trained checkpoints with zero out-of-radius
+  transfer, exact retained indices, exact trace replay, and mass-conservation
+  error below `1e-5`.
+
+These are descriptive single-seed differences, not statistical-significance
+estimates. R2 is slightly higher in the post-hoc aggregate; R3 remains the
+preregistered default rather than being replaced after observing results.
+
+![Radius sweep](docs/assets/threshold_heatmap.png)
+
+![Trained routing distance](docs/assets/trained_routing_distance_vs_radius.png)
+
+The routing-distance visualization summarizes soft token transport. It is not
+an attention, saliency, segmentation, or class-attribution map. Additional
+figures and result boundaries are documented in
+[docs/EXPERIMENTS.md](docs/EXPERIMENTS.md).
+
+## Sparse implementation gates and cost
+
+At the 224/p8 R3 scorer shape (`B=64`, `392×392` donor/receiver candidates):
+
+- dense vs sparse assignment max absolute error: `5.625e-7`;
+- input-gradient max errors: `2.772e-6` and `9.835e-7`;
+- invalid assignment mass: exactly zero;
+- scorer latency: `1.6573 ms → 1.4648 ms` (`-11.6%`);
+- scorer peak allocation: `237.69 MiB → 18.31 MiB` (`-92.3%`).
+
+The full-model implementation is not yet an end-to-end speed win. In one A100
+microbenchmark, sparse training was about 9.6% slower than the dense reference
+while reducing peak allocated memory by 7.1%; sparse evaluation was about 5.5%
+slower. The paper efficiency table must measure router, transport, recovery,
+and the full network on the same isolated hardware.
+
+## Installation
+
+The lock targets Linux x86-64, Python 3.10, PyTorch 2.6.0 + CUDA 12.4,
+torchvision 0.21.0, timm 0.9.11, Triton 3.2.0, and FlashAttention
+2.7.4.post1.
 
 ```bash
 conda env create -f environment.yml
@@ -24,140 +177,99 @@ conda activate mergenet-in1k
 python -m pip install -r requirements-lock.txt
 ```
 
-The FlashAttention entry is the upstream prebuilt `cp310`, CUDA 12, PyTorch 2.6, CXX11-ABI-false wheel. If the target machine does not match that ABI/platform, install the same FlashAttention release from source, then run the full preflight. Do not start a long run after skipping the attention tests.
+If the prebuilt FlashAttention wheel does not match the cluster ABI, build the
+same release from source and run the complete CUDA preflight. Do not skip the
+spatial or attention tests before a long run.
 
-## 2. Dataset layout
+## Dataset layout
 
-`DATA_DIR` must point to an ImageFolder-style ImageNet-1K root with 1,000 matching class directories in both splits:
+`DATA_DIR` must be ImageFolder-style ImageNet-1K with matching 1,000-class
+folders and the official counts:
 
 ```text
 ${DATA_DIR}/
-├── train/
-│   ├── n01440764/*.JPEG
-│   └── ...
-└── val/
-    ├── n01440764/*.JPEG
-    └── ...
+├── train/n01440764/*.JPEG  # 1,281,167 images total
+└── val/n01440764/*.JPEG    # 50,000 images total
 ```
 
-The original ILSVRC validation archive is flat; reorganize it into class directories before launching.
-
-## 3. Preflight
-
-Run from this directory. The preflight checks the 1,000 matching class folders and official image counts (1,281,167 train / 50,000 val), dependency versions, CUDA/FlashAttention availability, YAML keys, launcher state guards, a real temporary ImageFolder loader, accumulation/soft-target scheduling, attention forward/backward parity, and a CUDA model smoke test.
+## Preflight
 
 ```bash
-DATA_DIR=/path/to/imagenet \
-OUTPUT_DIR=/path/to/output \
+DATA_DIR=/datasets/imagenet \
+OUTPUT_DIR=/checkpoints/mergenet \
 GPUS=0,1,2,3,4,5,6,7 \
-bash scripts/preflight_imagenet.sh configs/mergenet_lambda4.yaml
+bash scripts/preflight_imagenet.sh configs/mergenet_l2_spatial_r3.yaml
 ```
 
-All checks must pass. `SKIP_GPU_TESTS=1` exists only for CPU packaging inspection and is not approval for a long run.
-The standalone preflight validates `GPUS` and maps it to
-`CUDA_VISIBLE_DEVICES`, exactly like the launcher; duplicate, malformed, or
-zero-padded GPU IDs are rejected before any CUDA import.
+The preflight verifies the dataset, dependency versions, YAML/trainer
+compatibility, accumulation schedule, ImageFolder loader, launcher guards,
+LocalBlock attention, model forward/backward, true-grid masking, and sparse
+score/transport parity. `SKIP_GPU_TESTS=1` is packaging-only and does not
+authorize long training.
 
-## 4. Paper-scale pretraining launch
+## Paper-scale training
 
-The safe default targets an effective global batch of 1,024 and keeps the micro-batch at or below 64 by selecting gradient accumulation automatically. For 8 GPUs this resolves to batch 64/GPU and `update_freq=2`; for 4 GPUs it resolves to batch 64/GPU and `update_freq=4`.
-
-The canonical paper-scale entrypoint fixes the λ4 ImageNet-1K / p8 / 300-epoch protocol and delegates runtime, preflight, resume, and output safety to the audited launcher:
+Single-node default:
 
 ```bash
-DATA_DIR=/path/to/imagenet \
-OUTPUT_DIR=/path/to/output \
+DATA_DIR=/datasets/imagenet \
+OUTPUT_DIR=/checkpoints/mergenet \
 GPUS=0,1,2,3,4,5,6,7 \
-RUN_NAME=in1k300_mergenet_lambda4_seed42 \
+RUN_NAME=mn_l2_spatial_r3__seed42 \
 bash scripts/pretrain_imagenet_300e.sh
 ```
 
-The matched DeiT baseline uses the same audited launcher and optimization protocol:
+The launcher keeps effective global batch 1,024. With 8 GPUs it resolves to
+`64×8×update_freq2`; with 4 GPUs it resolves to `64×4×update_freq4`. The
+learning rate remains `5e-4`. All formal runs start from scratch, use no KD,
+train for 300 epochs, and report epoch-299 EMA rather than selecting a best
+epoch.
+
+For the full matrix and multi-node Slurm launch, see
+[docs/PRETRAINING.md](docs/PRETRAINING.md). Run names and output directories
+must be unique per seed/variant.
+
+## Resume and output safety
+
+Each run writes `last.pth.tar`, `model_best.pth.tar`, a short checkpoint
+history, `args.yaml`, and `summary.csv` under `${OUTPUT_DIR}/${RUN_NAME}`.
+
+- `RESUME=auto` resumes only that run's `last.pth.tar`; otherwise it starts
+  only in an empty/log-only directory.
+- `RESUME=none` refuses every checkpoint/model artifact in the run directory.
+- An explicit `RESUME=/path/file.pth.tar` must exist.
+- Architecture, data, epoch, output, and checkpoint settings cannot be smuggled
+  through the launcher's extra-argument surface.
+
+Use a new run name for every seed and method. Preserve the config, command,
+code commit, environment lock, dataset fingerprint, GPU model, final EMA
+checkpoint hash, and completion status with every reported number.
+
+## Regenerating the matrix
 
 ```bash
-DATA_DIR=/path/to/imagenet \
-OUTPUT_DIR=/path/to/output \
-GPUS=0,1,2,3,4,5,6,7 \
-RUN_NAME=in1k300_deit_small_p8_seed42 \
-bash scripts/train_imagenet_300e.sh configs/deit_small_p8_baseline.yaml
+python scripts/materialize_experiment_matrix.py --check
+# Maintainers only, after intentionally changing the canonical protocol:
+python scripts/materialize_experiment_matrix.py --write
 ```
 
-Useful launcher variables:
+`--check` is part of the release contract and verifies all 10 formal configs
+plus the locality ablations.
 
-| Variable | Default | Meaning |
-|---|---:|---|
-| `GPUS` | all visible GPUs | Comma-separated physical GPU IDs; sets `CUDA_VISIBLE_DEVICES`. |
-| `RUN_NAME` | `in1k300_<variant>_seed42` | Single output-directory name; must begin with a letter/digit and cannot contain path separators. |
-| `NPROC_PER_NODE` | inferred | Number of local `torchrun` workers. |
-| `GLOBAL_BATCH` | `1024` | Effective batch across all workers and accumulation steps. |
-| `MAX_MICRO_BATCH` | `64` | Largest automatically selected per-GPU batch. |
-| `UPDATE_FREQ` | auto | Gradient accumulation steps. If set, the launcher derives the micro-batch and validates exact divisibility. |
-| `BATCH_SIZE` | auto | Per-GPU micro-batch. Can be set together with, or instead of, `UPDATE_FREQ`. |
-| `VAL_BATCH_SIZE` | YAML value | Optional per-GPU validation batch override. |
-| `RESUME` | `auto` | `auto`, `none`, or an explicit checkpoint file. |
-| `ALLOW_EXISTING_RUN_DIR` | `0` | `1` permits scratch/auto-without-last reuse only when every existing entry is a top-level regular `launcher_*.log` file. |
-| `MASTER_PORT` | `29500` | Local rendezvous port. |
-| `RUN_PREFLIGHT` | `1` | Run all safety gates immediately before `torchrun`. |
-| `DRY_RUN` | `0` | Print the resolved command without starting training. |
+## Limitations
 
-The invariant is:
+- The completed radius sweep uses one seed; its deltas are descriptive.
+- CIFAR mechanism evidence does not substitute for the pending ImageNet table.
+- The retained-token budget is fixed. Routing is input-adaptive, but per-image
+  token count is not.
+- Current evidence does not establish an end-to-end speed advantage over
+  no-merge DeiT.
+- True-grid locality applies to DTEM routing, not LocalBlock attention.
+- R3 is a preregistered working default, not a universal optimum.
+- Manhattan/Chebyshev distance, learned radii, layer placement, dense tasks,
+  and robustness are planned or incomplete and are not presented as results.
 
-```text
-effective global batch = BATCH_SIZE * NPROC_PER_NODE * UPDATE_FREQ
-```
+## License and attribution
 
-The YAML learning rate (`5e-4`) is the protocol value for global batch 1,024. If `GLOBAL_BATCH` is changed, pass an intentionally scaled `--lr` after the YAML path, for example:
-
-```bash
-GLOBAL_BATCH=512 bash scripts/train_imagenet_300e.sh \
-  configs/mergenet_lambda4.yaml --lr 2.5e-4
-```
-
-Only two arguments may follow the YAML path: a numeric `--lr` override and the
-opt-in `--prefetcher` flag. All protocol identity, path, resume, epoch, batch,
-dataset, output, checkpoint, and architecture settings are rejected there so
-the executed command cannot diverge from the preflighted YAML and launcher
-state. To change any of those settings, create and preflight a new YAML or use
-the documented launcher variable (`DATA_DIR`, `OUTPUT_DIR`, `RUN_NAME`,
-`RESUME`, `BATCH_SIZE`, `UPDATE_FREQ`, or `VAL_BATCH_SIZE`).
-
-The three formal YAML files train from scratch (`pretrained: false`). This
-trimmed handoff deliberately excludes MergeNet/ToMe's historical pretrained
-loader and differential-local-LR optimizer: a MergeNet/ToMe invocation with
-`--pretrained`, or with `--lr_local` different from `--lr`, fails before model
-construction. Use `--initial_checkpoint` for a local checkpoint and keep a
-single learning rate. The pinned upstream timm DeiT baseline retains its own
-`--pretrained` support, although the formal baseline protocol also starts from
-scratch.
-
-All delivered YAML files explicitly keep `no_prefetcher: true`, which uses the verified host-side Mixup path. The optional trainer flag `--prefetcher` enables timm's CUDA prefetcher/FastCollateMixup path; use it only after an additional short smoke run confirms finite loss and correct soft-target handling on the target environment.
-
-## 5. Resume and outputs
-
-Each run writes to `${OUTPUT_DIR}/${RUN_NAME}`. The trainer maintains `last.pth.tar`, `model_best.pth.tar`, a short checkpoint history, `args.yaml`, and `summary.csv`. Launcher stdout/stderr is appended to a timestamped file in the same run directory.
-
-- `RESUME=auto` resumes `${OUTPUT_DIR}/${RUN_NAME}/last.pth.tar` when it exists; otherwise it starts from scratch only if the run directory is empty.
-- `RESUME=/path/to/checkpoint.pth.tar` requires that exact file to exist.
-- `RESUME=none` starts from scratch and refuses to reuse a non-empty run directory, except for the log-only case below.
-
-Use a new `RUN_NAME` for a fresh replicate. To retry an aborted launch in a
-directory containing only top-level regular `launcher_*.log` files, explicitly
-set `ALLOW_EXISTING_RUN_DIR=1`. This exception never admits arbitrary files,
-symlinks, directories, or checkpoint/model artifacts (`*.pth*`, `*.pt`,
-`*.ckpt`, `*.safetensors`, `checkpoint-*`, `model_best*`, or `last*`); those
-remain fatal for scratch and auto-without-last runs regardless of the flag.
-
-## 6. First-run monitoring
-
-Before leaving a 300-epoch job unattended, verify the first optimizer updates and the first validation pass:
-
-- every rank reports the expected world size and no unused-parameter/DDP error;
-- loss and gradients remain finite under AMP;
-- the default host-side Mixup path is active unless `--prefetcher` was deliberately smoke-tested;
-- the printed micro-batch, accumulation, and effective global batch match the intended protocol;
-- `summary.csv`, `last.pth.tar`, and recovery checkpoints appear in the selected run directory;
-- restarting once with the same `RUN_NAME` and `RESUME=auto` continues at the next epoch.
-
-## Attribution and license
-
-This handoff is derived from OpenToMe by Westlake University CAIRI AI Lab and retains the upstream Apache-2.0 license and source-file notices. See `LICENSE`.
+Apache-2.0. This package is derived from OpenToMe by Westlake University CAIRI
+AI Lab and retains its source-file notices. See [LICENSE](LICENSE).
