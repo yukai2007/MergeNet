@@ -34,6 +34,10 @@ The matched dense DeiT-S/8 baseline is provided by pinned timm 0.9.11.
 | `scripts/submit_formal_matrix_slurm.sh` | dry-run-by-default 10-job submitter |
 | `scripts/verify_resume_checkpoint.py` | full-state/type/topology resume gate |
 | `docs/PRETRAINING.md` | single-/multi-node operational protocol |
+| `COAUTHOR_32GPU_HANDOFF.zh-CN.md` | exact 4×8-GPU waves, ETA, recovery, and delivery gate |
+| `docs/EXTERNAL_BASELINE_POSITIONING.md` | primary-source comparison and claim boundary |
+| `docs/MergeNet_32GPU_paper_briefing.zh-CN.pptx` | collaborator-facing evidence and training briefing |
+| `docs/MergeNet_32GPU_paper_briefing.zh-CN.js` | editable PptxGenJS authoring source for the briefing |
 
 ## Tests
 

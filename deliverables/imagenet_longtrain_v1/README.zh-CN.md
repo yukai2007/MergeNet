@@ -7,6 +7,13 @@
 > 证据边界：CIFAR-100 机制消融已经完成；ImageNet-1K 300e 最终结果仍在
 > 训练中。本 release 不提前声称 ImageNet 精度或端到端速度优势。
 
+> **32 张 A100 长训请先读：**
+> [32 卡合作者执行手册](COAUTHOR_32GPU_HANDOFF.zh-CN.md)。其中固定了 4×8 卡拆分、
+> Wave 1/2/3 的 4/4/2 个任务顺序、10–12 天交付预期、恢复和最终验收清单。
+> 配套 16 页论文视野与已有证据汇报见
+> [PPTX](docs/MergeNet_32GPU_paper_briefing.zh-CN.pptx)，可编辑源码见
+> [PptxGenJS](docs/MergeNet_32GPU_paper_briefing.zh-CN.js)。
+
 ## 架构与核心创新
 
 ```text

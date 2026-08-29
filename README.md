@@ -7,12 +7,19 @@ token-compression budget, and routing constrained by Euclidean distance on the
 original two-dimensional patch grid.
 
 > **Evidence status.** The controlled CIFAR-100 mechanism study is complete.
-> ImageNet-1K 300-epoch training is still in progress, so this release makes no
+> ImageNet-1K 300-epoch formal endpoints are pending, so this release makes no
 > final ImageNet accuracy claim.
 
 The complete code, pinned environment, configs, tests, and single-/multi-node
 launchers are in [deliverables/imagenet_longtrain_v1](deliverables/imagenet_longtrain_v1/).
 中文交接说明见 [README.zh-CN.md](deliverables/imagenet_longtrain_v1/README.zh-CN.md)。
+
+> **32×A100 coauthor handoff:** the exact 4×8-GPU launch order, 10-run matrix,
+> 10–12 day delivery expectation, resume procedure, and artifact checklist are
+> in [COAUTHOR_32GPU_HANDOFF.zh-CN.md](deliverables/imagenet_longtrain_v1/COAUTHOR_32GPU_HANDOFF.zh-CN.md).
+> The accompanying editable presentation is available as
+> [PPTX](deliverables/imagenet_longtrain_v1/docs/MergeNet_32GPU_paper_briefing.zh-CN.pptx)
+> with its [PptxGenJS source](deliverables/imagenet_longtrain_v1/docs/MergeNet_32GPU_paper_briefing.zh-CN.js).
 
 ## Core idea
 
@@ -60,6 +67,7 @@ bash scripts/pretrain_imagenet_300e.sh
 ```
 
 Before training, read the package [README](deliverables/imagenet_longtrain_v1/README.md),
+[32-GPU coauthor handoff](deliverables/imagenet_longtrain_v1/COAUTHOR_32GPU_HANDOFF.zh-CN.md),
 [architecture notes](deliverables/imagenet_longtrain_v1/docs/ARCHITECTURE.md), and
 [experiment protocol](deliverables/imagenet_longtrain_v1/docs/EXPERIMENTS.md).
 

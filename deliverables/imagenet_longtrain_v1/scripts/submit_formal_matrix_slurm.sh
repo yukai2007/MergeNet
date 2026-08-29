@@ -17,6 +17,16 @@ EXECUTE="${EXECUTE:-0}"
 [[ "${EXECUTE}" == 0 || "${EXECUTE}" == 1 ]] \
   || die "EXECUTE must be 0 or 1; got ${EXECUTE}"
 
+# A 32-GPU handoff is intentionally three scheduler waves of independent
+# eight-GPU jobs.  ``all`` preserves the original 10-job interface, but does
+# not impose a scheduler-side concurrency cap; use waves 1, 2, and 3 in order
+# when the allocation/budget must never exceed 32 GPUs.
+WAVE="${WAVE:-all}"
+case "${WAVE}" in
+  1|2|3|all) ;;
+  *) die "WAVE must be 1, 2, 3, or all; got ${WAVE}" ;;
+esac
+
 NODES="${NODES:-1}"
 GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
 CPUS_PER_TASK="${CPUS_PER_TASK:-64}"
@@ -66,6 +76,47 @@ for index in "${!expected_names[@]}"; do
     || die "formal matrix identity mismatch at index ${index}"
 done
 
+case "${WAVE}" in
+  1)
+    selected_names=(
+      mn_l2_spatial_r3__seed42.yaml
+      mn_l2_global__seed42.yaml
+      deit_dense__seed42.yaml
+      mn_l2_flat_w8__seed42.yaml
+    )
+    ;;
+  2)
+    selected_names=(
+      mn_l2_spatial_r3__seed43.yaml
+      mn_l2_spatial_r3__seed44.yaml
+      mn_l2_global__seed43.yaml
+      mn_l2_global__seed44.yaml
+    )
+    ;;
+  3)
+    selected_names=(
+      deit_dense__seed43.yaml
+      deit_dense__seed44.yaml
+    )
+    ;;
+  all)
+    selected_names=("${expected_names[@]}")
+    ;;
+esac
+
+declare -A config_by_name=()
+for config in "${configs[@]}"; do
+  config_by_name["$(basename "${config}")"]="${config}"
+done
+selected_configs=()
+for selected_name in "${selected_names[@]}"; do
+  [[ -n "${config_by_name[${selected_name}]:-}" ]] \
+    || die "selected formal config is missing: ${selected_name}"
+  selected_configs+=("${config_by_name[${selected_name}]}")
+done
+[[ "${#selected_configs[@]}" -eq "${#selected_names[@]}" ]] \
+  || die "internal wave selection count mismatch for WAVE=${WAVE}"
+
 SBATCH_BIN="${SBATCH_BIN:-sbatch}"
 if [[ "${EXECUTE}" == 1 ]]; then
   command -v "${SBATCH_BIN}" >/dev/null 2>&1 \
@@ -107,7 +158,11 @@ print_command() {
 }
 
 submitted=0
-for config in "${configs[@]}"; do
+info "selected WAVE=${WAVE}: ${#selected_configs[@]} independent job(s), ${NODES} node(s) x ${GPUS_PER_NODE} GPU(s) each"
+if [[ "${WAVE}" == all ]]; then
+  info 'WAVE=all has no concurrency cap; use WAVE=1, then 2, then 3 for a staged 32-GPU campaign'
+fi
+for config in "${selected_configs[@]}"; do
   filename=$(basename "${config}")
   run_name=${filename%.yaml}
   if [[ "${run_name}" =~ __seed([0-9]+)$ ]]; then
@@ -134,7 +189,7 @@ for config in "${configs[@]}"; do
 done
 
 if [[ "${EXECUTE}" == 0 ]]; then
-  info 'printed 10 commands; nothing submitted (set EXECUTE=1 to submit)'
+  info "printed ${#selected_configs[@]} command(s); nothing submitted (set EXECUTE=1 to submit)"
 else
-  info "submitted ${submitted}/10 independent formal jobs"
+  info "submitted ${submitted}/${#selected_configs[@]} independent formal jobs for WAVE=${WAVE}"
 fi

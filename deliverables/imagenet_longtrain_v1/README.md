@@ -9,6 +9,15 @@ for single-node and Slurm multi-node training.
 > ImageNet-1K results are pending. Do not cite this repository as a completed
 > ImageNet accuracy or end-to-end speed result.
 
+> **Running on 32 A100s?** Start with the
+> [Chinese coauthor execution handoff](COAUTHOR_32GPU_HANDOFF.zh-CN.md). It
+> freezes 32 GPUs as four independent 8-GPU jobs, gives the exact 10-run Wave
+> 1/2/3 order (4/4/2 jobs), a 10–12 day delivery expectation, and the final
+> artifact gate.
+> A 16-slide evidence and paper-positioning briefing is included at
+> [PPTX](docs/MergeNet_32GPU_paper_briefing.zh-CN.pptx), with editable
+> [PptxGenJS source](docs/MergeNet_32GPU_paper_briefing.zh-CN.js).
+
 ## The released model
 
 MN-L2-R3 is a DeiT-S-scale hybrid vision transformer:
@@ -112,6 +121,9 @@ no release launcher selects them.
 External token-reduction methods such as ToMe, PiToMe/MCTF, ALGM, PM-ViT, and
 other spatially aware methods should be compared under their documented
 protocols. This release does not fill in unrun external-baseline numbers.
+See [docs/EXTERNAL_BASELINE_POSITIONING.md](docs/EXTERNAL_BASELINE_POSITIONING.md)
+for the direct DTEM lineage, required DTEM/ToMe/MCTF comparison, and the claim
+boundary imposed by spatial prior art.
 
 ## Completed mechanism evidence
 

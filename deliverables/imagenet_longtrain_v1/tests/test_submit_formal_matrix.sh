@@ -34,6 +34,41 @@ grep -Fq '/path/to/imagenet' <<< "${dry_output}" \
   || fail 'dry-run did not use an explicit portable dataset placeholder'
 grep -Fq 'nothing submitted' <<< "${dry_output}" \
   || fail 'dry-run did not state its non-mutating status'
+grep -Fq 'WAVE=all has no concurrency cap' <<< "${dry_output}" \
+  || fail 'all-matrix dry-run did not disclose its unconstrained scheduler concurrency'
+
+assert_wave() {
+  local wave="$1"
+  local expected_count="$2"
+  shift 2
+  local output names actual_name
+  output=$(env -u DATA_DIR -u OUTPUT_DIR WAVE="${wave}" bash "${SUBMITTER}" 2>&1) \
+    || fail "WAVE=${wave} dry-run failed"
+  [[ "$(grep -c '^\[matrix-submit\]\[DRY-RUN\]' <<< "${output}")" -eq "${expected_count}" ]] \
+    || fail "WAVE=${wave} did not print ${expected_count} commands"
+  names=$(sed -nE 's/.*RUN_NAME=([^ ]+).*/\1/p' <<< "${output}")
+  [[ "$(wc -l <<< "${names}")" -eq "${expected_count}" ]] \
+    || fail "WAVE=${wave} run identities could not be parsed"
+  for actual_name in "$@"; do
+    grep -Fxq "${actual_name}" <<< "${names}" \
+      || fail "WAVE=${wave} omitted ${actual_name}"
+  done
+}
+
+assert_wave 1 4 \
+  mn_l2_spatial_r3__seed42 mn_l2_global__seed42 \
+  deit_dense__seed42 mn_l2_flat_w8__seed42
+assert_wave 2 4 \
+  mn_l2_spatial_r3__seed43 mn_l2_spatial_r3__seed44 \
+  mn_l2_global__seed43 mn_l2_global__seed44
+assert_wave 3 2 deit_dense__seed43 deit_dense__seed44
+
+invalid_wave_output=''
+if invalid_wave_output=$(WAVE=0 bash "${SUBMITTER}" 2>&1); then
+  fail 'invalid WAVE value was accepted'
+fi
+grep -Fq 'WAVE must be 1, 2, 3, or all' <<< "${invalid_wave_output}" \
+  || fail "invalid WAVE failed for the wrong reason: ${invalid_wave_output}"
 
 invalid_output=''
 if invalid_output=$(EXECUTE=yes bash "${SUBMITTER}" 2>&1); then
@@ -76,8 +111,24 @@ grep -Fq -- '--comment=contract-test' "${capture}" || fail 'site extra args were
   || fail 'formal jobs did not receive 10 distinct scheduler job names'
 grep -Fq -- '--job-name=mn_l2_spatial_r3__seed43' "${capture}" \
   || fail 'scheduler job name does not match the formal run identity'
-grep -Fq 'submitted 10/10 independent formal jobs' <<< "${execute_output}" \
+grep -Fq 'submitted 10/10 independent formal jobs for WAVE=all' <<< "${execute_output}" \
   || fail 'submitter did not report complete submission'
+
+# The intended 32-GPU first tranche is four genuinely separate one-node,
+# eight-GPU sbatch calls, not one 32-GPU distributed training job.
+wave_capture="${TEST_TMP}/sbatch-wave1.tsv"
+: > "${wave_capture}"
+WAVE=1 EXECUTE=1 \
+DATA_DIR="${TEST_TMP}/imagenet" OUTPUT_DIR="${TEST_TMP}/outputs" \
+NODES=1 GPUS_PER_NODE=8 SBATCH_BIN="${FAKE_SBATCH}" \
+CAPTURE_FILE="${wave_capture}" bash "${SUBMITTER}" >/dev/null \
+  || fail 'WAVE=1 fake submission failed'
+[[ "$(wc -l < "${wave_capture}")" -eq 4 ]] \
+  || fail 'WAVE=1 did not invoke four independent sbatch jobs'
+[[ "$(grep -c -- '--nodes=1' "${wave_capture}")" -eq 4 ]] \
+  || fail 'WAVE=1 jobs were not all single-node jobs'
+[[ "$(grep -c -- '--gpus-per-node=8' "${wave_capture}")" -eq 4 ]] \
+  || fail 'WAVE=1 jobs were not all eight-GPU jobs'
 
 # Execute the sbatch template itself with a fake srun. This guards the critical
 # dispatch edge: TRAIN_CONFIG must select the generic guarded launcher, while

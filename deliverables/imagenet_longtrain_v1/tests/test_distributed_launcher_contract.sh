@@ -81,6 +81,32 @@ seed_from_config=$(invoke \
 grep -q -- '--seed 44' <<< "${seed_from_config}" \
   || fail 'launcher did not inherit seed 44 from the selected formal config'
 
+# Every registered formal job uses one eight-GPU process group and the exact
+# 64 x 8 x 2 = 1,024 optimization schedule.  Exercise all ten configs, not
+# just the primary R3 wrapper, so a baseline-specific config cannot silently
+# drift to a different batch/seed identity.
+formal_count=0
+for formal_config in "${ROOT_DIR}"/configs/formal/*.yaml; do
+  formal_run=$(basename "${formal_config}" .yaml)
+  formal_seed=${formal_run##*__seed}
+  formal_output=$(invoke \
+    SEED= RUN_NAME="${formal_run}" \
+    bash "${LAUNCHER}" "${formal_config}" 2>&1) \
+    || fail "formal launcher dry-run failed: ${formal_run}"
+  grep -Fq 'workers(local)=8, world_size=8' <<< "${formal_output}" \
+    || fail "formal job is not one eight-GPU run: ${formal_run}"
+  grep -Fq 'batch/GPU=64, update_freq=2, effective_global_batch=1024' \
+    <<< "${formal_output}" \
+    || fail "formal job batch schedule drifted: ${formal_run}"
+  grep -q -- "--seed ${formal_seed}" <<< "${formal_output}" \
+    || fail "formal job seed does not match its config identity: ${formal_run}"
+  grep -q -- "--experiment ${formal_run}" <<< "${formal_output}" \
+    || fail "formal job run identity was not forwarded: ${formal_run}"
+  formal_count=$((formal_count + 1))
+done
+[[ "${formal_count}" -eq 10 ]] \
+  || fail "formal launcher contract exercised ${formal_count} configs, expected 10"
+
 multinode=$(invoke \
   LAUNCH_MODE=multinode NNODES=2 NODE_RANK=1 \
   MASTER_ADDR=trainer-01 MASTER_PORT=29400 LAUNCH_ID=paper-a1 \

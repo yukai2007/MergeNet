@@ -1,5 +1,16 @@
 # True-2D locality paper release — 2026-08-27
 
+## 32-GPU collaborator handoff — 2026-08-29
+
+- Added an immutable-tag workflow and a Chinese execution handoff for four
+  independent eight-GPU jobs on a 32×A100 allocation.
+- The formal submitter now supports fail-closed `WAVE=1|2|3|all` selection:
+  the staged waves submit 4, 4, and 2 jobs and avoid accidentally requesting
+  80 GPUs at once.
+- Added an evidence/positioning deck and a primary-source external-baseline
+  boundary. The package states SOTA potential, not a completed SOTA result.
+- No model, optimizer, dataset, or 300-epoch scientific setting changed.
+
 This release changes the public default from the historical λ4 flattened
 window to the preregistered MN-L2-R3 design used by the formal ImageNet
 campaign.
