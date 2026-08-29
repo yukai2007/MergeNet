@@ -16,6 +16,7 @@ Hacked together by / Copyright 2020 Ross Wightman (https://github.com/rwightman)
 """
 import argparse
 import copy
+import math
 import time
 import yaml
 import os
@@ -444,8 +445,8 @@ parser.add_argument('--gp', default=None, type=str, metavar='POOL',
                     help='Global pool type, one of (fast, avg, max, avgmax, avgmaxc). Model default if None.')
 parser.add_argument('--img_size', type=int, default=None, metavar='N',
                     help='Image patch size (default: None => model default)')
-parser.add_argument('--patch_size', type=int, default=16, metavar='N',
-                    help='Patch size for ViT (default: 16)')
+parser.add_argument('--patch_size', type=int, default=8, metavar='N',
+                    help='Patch size for the paper models (default: 8)')
 parser.add_argument('--input_size', default=None, nargs=3, type=int,
                     metavar='N N N', help='Input all image dimensions (d h w, e.g. --input-size 3 224 224), uses model default if empty')
 parser.add_argument('--crop_pct', default=0.90, type=float,
@@ -464,6 +465,32 @@ parser.add_argument('-vb', '--validation-batch-size', type=int, default=None, me
 # DETM parameters
 parser.add_argument("--dtem_window_size", type=int, default=None, 
                     help="Window size for DETM (None means global / no windowing).")
+parser.add_argument(
+    "--dtem_spatial_radius",
+    type=float,
+    default=None,
+    help=(
+        "Optional true 2-D Euclidean donor/receiver mask radius in patch-grid "
+        "units. Requires --dtem_window_size 0."
+    ),
+)
+parser.add_argument(
+    "--dtem_spatial_metric",
+    type=str,
+    default="euclidean",
+    choices=["euclidean"],
+    help="Distance metric for --dtem_spatial_radius (locked to euclidean).",
+)
+parser.add_argument(
+    "--dtem_spatial_backend",
+    type=str,
+    default="dense",
+    choices=["sparse", "dense"],
+    help=(
+        "Implementation for 2-D radius matching. sparse computes and transports "
+        "only local-neighborhood edges; dense is the mathematical reference."
+    ),
+)
 parser.add_argument("--dtem_r", type=int, default=2, 
                     help="Reduction ratio r in DETM.")
 parser.add_argument("--dtem_t", type=int, default=1,
@@ -495,7 +522,7 @@ parser.add_argument(
 parser.add_argument(
     "--dtem_eval_grouping",
     type=str,
-    default="alternating_per_layer",
+    default="alternating_per_layer_fast",
     choices=["alternating", "alternating_per_layer", "alternating_per_layer_fast", "seeded"],
     help=(
         "Deterministic DTEM donor/receiver partition used by validation. "
@@ -577,12 +604,12 @@ parser.add_argument('--fusion_init_on_load', type=str, default='prefer_a',
 parser.add_argument('--fusion_type', type=str, default='cat_linear',
                     choices=['cat_linear', 'scalar_blend'],
                     help='dual_ab fusion: concat+Linear(2C→C) or scalar blend of two logits')
-parser.add_argument('--branch_b_lambda_local', type=float, default=4.0,
+parser.add_argument('--branch_b_lambda_local', type=float, default=2.0,
                     help='branch B lambda_local (compression); branch A is fixed to 1.0')
 parser.add_argument('--branch_b_total_merge_latent', type=int, default=0,
                     help='branch B total_merge_latent')
 parser.add_argument('--branch_b_dtem_window_size', type=int, default=None,
-                    help='branch B DTEM window size; None uses canonical MergeNet-B default 8')
+                    help='branch B DTEM window size; None follows the paper-default R3 geometry')
 parser.add_argument('--branch_b_use_softkmax', dest='branch_b_use_softkmax', action='store_true', default=True,
                     help='enable softkmax for branch B (canonical MergeNet-B default)')
 parser.add_argument('--no_branch_b_use_softkmax', dest='branch_b_use_softkmax', action='store_false',
@@ -883,9 +910,8 @@ def _parse_args():
                 )
             parser.set_defaults(**cfg)
 
-    # Canonical MergeNet has historical defaults that differ from the generic
-    # parser defaults. Track the source, not value equality: an explicit
-    # --lambda_local 2.0 or --total_merge_latent 4 must never be overwritten.
+    # Track the source, not value equality: explicit legacy/global/ablation
+    # settings must never be overwritten by the paper-default R3 profile.
     lambda_local_explicit = (
         'lambda_local' in cfg
         or _option_was_provided(remaining, '--lambda_local')
@@ -893,6 +919,46 @@ def _parse_args():
     total_merge_latent_explicit = (
         'total_merge_latent' in cfg
         or _option_was_provided(remaining, '--total_merge_latent')
+    )
+    dtem_window_explicit = (
+        'dtem_window_size' in cfg
+        or _option_was_provided(remaining, '--dtem_window_size')
+    )
+    dtem_radius_explicit = (
+        'dtem_spatial_radius' in cfg
+        or _option_was_provided(remaining, '--dtem_spatial_radius')
+    )
+    dtem_backend_explicit = (
+        'dtem_spatial_backend' in cfg
+        or _option_was_provided(remaining, '--dtem_spatial_backend')
+    )
+    img_size_explicit = (
+        'img_size' in cfg
+        or _option_was_provided(remaining, '--img_size')
+    )
+    local_cls_global_explicit = (
+        'local_cls_global' in cfg
+        or _option_was_provided(remaining, '--local_cls_global')
+    )
+    soft_topk_explicit = (
+        'soft_topk' in cfg
+        or _option_was_provided(remaining, '--soft_topk')
+    )
+    soft_topk_aux_weight_explicit = (
+        'soft_topk_aux_weight' in cfg
+        or _option_was_provided(remaining, '--soft_topk_aux_weight')
+    )
+    soft_topk_aux_start_explicit = (
+        'soft_topk_aux_start_epoch' in cfg
+        or _option_was_provided(remaining, '--soft_topk_aux_start_epoch')
+    )
+    soft_topk_aux_ramp_explicit = (
+        'soft_topk_aux_ramp_epochs' in cfg
+        or _option_was_provided(remaining, '--soft_topk_aux_ramp_epochs')
+    )
+    dtem_eval_grouping_explicit = (
+        'dtem_eval_grouping' in cfg
+        or _option_was_provided(remaining, '--dtem_eval_grouping')
     )
 
     # The main arg parser parses the rest of the args, the usual
@@ -909,21 +975,64 @@ def _parse_args():
     if args.use_softkmax is None:
         args.use_softkmax = True if is_canonical_mergenet else False
     if is_canonical_mergenet:
-        if args.dtem_window_size is None:
-            args.dtem_window_size = 8
+        if not img_size_explicit and args.img_size is None:
+            args.img_size = 224
+        if not dtem_window_explicit:
+            args.dtem_window_size = 0
+        if not dtem_radius_explicit and not dtem_window_explicit:
+            args.dtem_spatial_radius = 3.0
+        if not dtem_backend_explicit:
+            args.dtem_spatial_backend = (
+                'sparse' if args.dtem_spatial_radius is not None else 'dense'
+            )
         if args.dtem_feat_dim is None:
             args.dtem_feat_dim = 64
         if not lambda_local_explicit:
-            args.lambda_local = 4.0
+            args.lambda_local = 2.0
         if not total_merge_latent_explicit:
             args.total_merge_latent = 0
+        if args.local_depth is None:
+            args.local_depth = 6
+        if args.latent_depth is None:
+            args.latent_depth = 6
+        if not local_cls_global_explicit:
+            args.local_cls_global = True
+        if not soft_topk_explicit:
+            args.soft_topk = True
+        if not soft_topk_aux_weight_explicit:
+            args.soft_topk_aux_weight = 0.05
+        if not soft_topk_aux_start_explicit:
+            args.soft_topk_aux_start_epoch = 20
+        if not soft_topk_aux_ramp_explicit:
+            args.soft_topk_aux_ramp_epochs = 20
+        if not dtem_eval_grouping_explicit:
+            args.dtem_eval_grouping = 'alternating_per_layer_fast'
         if args.swa_size is None:
             args.swa_size = 256
         if 'dual_ab' in model_name_lower:
             if args.branch_b_dtem_window_size is None:
-                args.branch_b_dtem_window_size = 8
+                args.branch_b_dtem_window_size = (
+                    0 if args.dtem_spatial_radius is not None else 8
+                )
             if args.branch_b_swa_size is None:
                 args.branch_b_swa_size = 256
+    if args.dtem_spatial_radius is not None:
+        if not _is_tome_family_model(args.model):
+            raise ValueError("--dtem_spatial_radius is only valid for MergeNet/ToMe models")
+        if not math.isfinite(args.dtem_spatial_radius) or args.dtem_spatial_radius <= 0:
+            raise ValueError("--dtem_spatial_radius must be positive and finite")
+        if args.dtem_window_size != 0:
+            raise ValueError(
+                "--dtem_spatial_radius requires explicit --dtem_window_size 0"
+            )
+        if (
+            'dual_ab' in model_name_lower
+            and args.branch_b_dtem_window_size is not None
+            and args.branch_b_dtem_window_size != 0
+        ):
+            raise ValueError(
+                "--dtem_spatial_radius requires --branch_b_dtem_window_size 0"
+            )
     if args.min_lr is None:
         args.min_lr = args.lr * args.min_lr_ratio
 
@@ -1272,6 +1381,9 @@ def _teacher_model_kwargs(args):
             'lambda_local': args.lambda_local,
             'total_merge_latent': args.total_merge_latent,
             'dtem_window_size': args.dtem_window_size,
+            'dtem_spatial_radius': args.dtem_spatial_radius,
+            'dtem_spatial_metric': args.dtem_spatial_metric,
+            'dtem_spatial_backend': args.dtem_spatial_backend,
             'dtem_t': args.dtem_t,
             'dtem_feat_dim': args.dtem_feat_dim,
             'use_softkmax': bool(args.use_softkmax),
@@ -1735,7 +1847,7 @@ def main():
     swa_size = args.swa_size
     if is_canonical_mergenet:
         if dtem_window_size is None:
-            dtem_window_size = 8
+            dtem_window_size = 0
         if dtem_feat_dim is None:
             dtem_feat_dim = 64
         # _parse_args has already resolved canonical defaults while preserving
@@ -1756,6 +1868,9 @@ def main():
             'img_size': args.img_size,
             'patch_size': args.patch_size,
             'dtem_window_size': dtem_window_size,
+            'dtem_spatial_radius': args.dtem_spatial_radius,
+            'dtem_spatial_metric': args.dtem_spatial_metric,
+            'dtem_spatial_backend': args.dtem_spatial_backend,
             'dtem_r': args.dtem_r,
             'dtem_t': args.dtem_t,
             'dtem_feat_dim': dtem_feat_dim,

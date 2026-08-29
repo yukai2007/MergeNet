@@ -11,7 +11,10 @@ from timm.models.registry import register_model
 from opentome.timm.dtem import (
     DTEMBlock,
     DTEM_EVAL_GROUPING_MODES,
+    DTEM_SPATIAL_BACKENDS,
     DTEM_TRAIN_GROUPING_MODES,
+    adjacency_to_padded_neighbors,
+    build_patch_spatial_adjacency,
 )
 from opentome.tome.tome import token_unmerge_from_map, parse_r
 from opentome.timm.bias_local_attn import LocalBlock
@@ -19,22 +22,52 @@ from opentome.utils.thetopk import ThreTopK
 
 
 MERGENET_SMALL_CANONICAL_KWARGS = {
-    "lambda_local": 4.0,
+    # Paper default: MN-L2 with geometry-faithful DTEM routing on the
+    # original 2-D patch grid.  Keep this in sync with
+    # configs/mergenet_l2_spatial_r3.yaml and tests/test_release_contract.py.
+    "img_size": 224,
+    "patch_size": 8,
+    "local_depth": 6,
+    "latent_depth": 6,
+    "lambda_local": 2.0,
     "total_merge_latent": 0,
-    "dtem_window_size": 8,
+    "dtem_window_size": 0,
+    "dtem_spatial_radius": 3.0,
+    "dtem_spatial_metric": "euclidean",
+    "dtem_spatial_backend": "sparse",
+    "dtem_r": 2,
     "use_softkmax": True,
     "swa_size": 256,
     "dtem_feat_dim": 64,
     "dtem_t": 1,
+    "dtem_train_grouping": "random_per_sample",
+    "dtem_train_grouping_seed": 0,
+    "dtem_eval_grouping": "alternating_per_layer_fast",
+    "dtem_eval_grouping_seed": 0,
+    "metric_grad_scale": 0.1,
+    "source_trace_mode": "center",
+    "local_block_window": 16,
+    "local_cls_global": True,
+    "soft_topk": True,
+    "soft_topk_aux_weight": 0.05,
 }
 
 
 def _with_mergenet_small_defaults(kwargs):
-    """Canonical single-branch MergeNet-B config."""
+    """Canonical single-branch MN-L2-R3 true-grid configuration."""
     resolved = dict(kwargs)
+    explicit_keys = set(resolved)
     for key, value in MERGENET_SMALL_CANONICAL_KWARGS.items():
-        if resolved.get(key, None) is None:
-            resolved[key] = value
+        # Absence selects the paper default.  Explicit ``None`` is meaningful
+        # for controlled global/flat routing configs (no spatial radius) and
+        # must not be silently rewritten to R3.  timm removes None-valued
+        # kwargs before calling the factory, so an explicitly supplied DTEM
+        # window is also the durable sentinel for global/flat geometry.
+        if key not in resolved:
+            if key == "dtem_spatial_radius" and "dtem_window_size" in explicit_keys:
+                resolved[key] = None
+            else:
+                resolved[key] = value
     return resolved
 
 
@@ -112,7 +145,6 @@ class MyCrossAttention(nn.Module):
                 k_proj = self.k_proj(kv.float())  # (Bk, Nk, C)
                 v_proj = self.v_proj(kv.float())  # (Bk, Nk, C)
         else:
-            print("error")
             q_proj = self.q_proj(q.float())   # (Bq, Nq, C)
             k_proj = self.k_proj(kv.float())  # (Bk, Nk, C)
             v_proj = self.v_proj(kv.float())  # (Bk, Nk, C)
@@ -203,7 +235,10 @@ class LocalEncoder(nn.Module):
                  dtem_feat_dim=None, dtem_window_size: int = None, dtem_t: int = 1,
                  total_merge_local: int = 0, use_softkmax: bool = False, swa_size: int = None,
                  local_block_window: int = 16, metric_grad_scale: float = 0.1,
-                 local_cls_global: bool = False, source_trace_mode: str = "center"):
+                 local_cls_global: bool = False, source_trace_mode: str = "center",
+                 dtem_spatial_radius: float = None,
+                 dtem_spatial_metric: str = "euclidean",
+                 dtem_spatial_backend: str = "dense"):
         super().__init__()
 
         if local_depth <= 0:
@@ -283,6 +318,50 @@ class LocalEncoder(nn.Module):
         self.merge_block = DTEMMergeOnly()
 
         window_size = dtem_window_size if dtem_window_size is not None else 0
+        if dtem_spatial_radius is not None and window_size != 0:
+            raise ValueError(
+                "dtem_spatial_radius requires global DTEM candidates; set "
+                "dtem_window_size=0 instead of combining two locality rules"
+            )
+        self.dtem_spatial_radius = (
+            None if dtem_spatial_radius is None else float(dtem_spatial_radius)
+        )
+        self.dtem_spatial_metric = str(dtem_spatial_metric)
+        self.dtem_spatial_backend = str(dtem_spatial_backend)
+        if self.dtem_spatial_backend not in DTEM_SPATIAL_BACKENDS:
+            raise ValueError(
+                f"Unsupported dtem_spatial_backend {self.dtem_spatial_backend!r}; "
+                f"expected one of {DTEM_SPATIAL_BACKENDS}"
+            )
+        patch_grid_size = tuple(int(value) for value in self.vit.patch_embed.grid_size)
+        if self.dtem_spatial_radius is None:
+            spatial_adjacency = torch.empty(0, 0, dtype=torch.bool)
+            spatial_neighbor_indices = torch.empty(0, 0, dtype=torch.long)
+            spatial_neighbor_valid = torch.empty(0, 0, dtype=torch.bool)
+        else:
+            spatial_adjacency = build_patch_spatial_adjacency(
+                patch_grid_size,
+                self.dtem_spatial_radius,
+                metric=self.dtem_spatial_metric,
+            )
+            spatial_neighbor_indices, spatial_neighbor_valid = (
+                adjacency_to_padded_neighbors(spatial_adjacency)
+            )
+        # The adjacency is deterministic geometry, not learned state.  Keep it
+        # out of checkpoints while still letting module.to(device) move it once.
+        self.register_buffer(
+            "_dtem_spatial_adjacency", spatial_adjacency, persistent=False
+        )
+        self.register_buffer(
+            "_dtem_spatial_neighbor_indices",
+            spatial_neighbor_indices,
+            persistent=False,
+        )
+        self.register_buffer(
+            "_dtem_spatial_neighbor_valid",
+            spatial_neighbor_valid,
+            persistent=False,
+        )
         use_source_matrix = source_trace_mode in ("matrix", "detached")
         self._tome_info = {
             "r": None,
@@ -299,6 +378,14 @@ class LocalEncoder(nn.Module):
             "tau2": 30.0,
             "feat_dim": self.metric_dim,
             "window_size": window_size,
+            "dtem_spatial_radius": self.dtem_spatial_radius,
+            "dtem_spatial_metric": self.dtem_spatial_metric,
+            "dtem_spatial_backend": self.dtem_spatial_backend,
+            "patch_grid_size": patch_grid_size,
+            "num_prefix_tokens": int(self.vit.num_prefix_tokens),
+            "spatial_adjacency": None,
+            "spatial_neighbor_indices": None,
+            "spatial_neighbor_valid": None,
             "t": dtem_t,
             "use_softkmax": use_softkmax,
             "swa_size": swa_size,
@@ -449,6 +536,21 @@ class LocalEncoder(nn.Module):
         )
         self._tome_info["r"] = r_list
         self._tome_info["size"] = torch.ones_like(x[..., 0:1])
+        self._tome_info["spatial_adjacency"] = (
+            self._dtem_spatial_adjacency
+            if self._dtem_spatial_adjacency.numel() > 0
+            else None
+        )
+        self._tome_info["spatial_neighbor_indices"] = (
+            self._dtem_spatial_neighbor_indices
+            if self._dtem_spatial_neighbor_indices.numel() > 0
+            else None
+        )
+        self._tome_info["spatial_neighbor_valid"] = (
+            self._dtem_spatial_neighbor_valid
+            if self._dtem_spatial_neighbor_valid.numel() > 0
+            else None
+        )
         self._prepare_trace_for_forward()
         self._tome_info["token_counts_local"] = []
 
@@ -569,6 +671,9 @@ class HybridToMeModel(nn.Module):
                  drop_path_rate=0.1,
                  num_classes=1000, 
                  dtem_window_size: int = None, 
+                 dtem_spatial_radius: float = None,
+                 dtem_spatial_metric: str = "euclidean",
+                 dtem_spatial_backend: str = "dense",
                  dtem_r: int = 2,
                  dtem_t: int = 1,
                  dtem_train_grouping: str = "random_per_sample",
@@ -623,6 +728,9 @@ class HybridToMeModel(nn.Module):
         # ------ DETM setups ------ #
         self.dtem_feat_dim = dtem_feat_dim
         self.dtem_window_size = dtem_window_size
+        self.dtem_spatial_radius = dtem_spatial_radius
+        self.dtem_spatial_metric = dtem_spatial_metric
+        self.dtem_spatial_backend = dtem_spatial_backend
         
         # 计算 total_merge_local: N * (lambda - 1) / lambda
         num_patches = (img_size // patch_size) ** 2
@@ -659,6 +767,9 @@ class HybridToMeModel(nn.Module):
             drop_path_rate=drop_path_rate,
             dtem_feat_dim=self.dtem_feat_dim,
             dtem_window_size=self.dtem_window_size,
+            dtem_spatial_radius=self.dtem_spatial_radius,
+            dtem_spatial_metric=self.dtem_spatial_metric,
+            dtem_spatial_backend=self.dtem_spatial_backend,
             dtem_t=self.dtem_t,
             total_merge_local=self.total_merge_local,
             use_softkmax=self.use_softkmax,
@@ -1473,7 +1584,7 @@ def hybridtomevit_base_cls(**kwargs):
 
 @register_model
 def mergenet_small_cls(**kwargs):
-    """Canonical single-branch MergeNet-B classifier."""
+    """Canonical MN-L2-R3 classifier with true 2-D Euclidean routing."""
     kwargs = _with_mergenet_small_defaults(kwargs)
     model = CLSHybridToMeModel(arch='small', remove_decoder_cross_attention=True, **kwargs)
     return model

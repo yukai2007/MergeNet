@@ -4,7 +4,7 @@ set -Eeuo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT_DIR=$(cd "${SCRIPT_DIR}/.." && pwd)
 PYTHON_BIN="${PYTHON_BIN:-python}"
-CONFIG="${1:-${ROOT_DIR}/configs/mergenet_lambda4.yaml}"
+CONFIG="${1:-${ROOT_DIR}/configs/mergenet_l2_spatial_r3.yaml}"
 
 info() { printf '[preflight] %s\n' "$*"; }
 warn() { printf '[preflight][WARN] %s\n' "$*" >&2; }
@@ -46,7 +46,7 @@ class_diff=$(
   comm -3 \
     <(find -L "${DATA_DIR}/train" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | LC_ALL=C sort) \
     <(find -L "${DATA_DIR}/val" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | LC_ALL=C sort) \
-    | head -n 1
+    | sed -n '1p'
 )
 [[ -z "${class_diff}" ]] || die 'train and val class-directory names do not match'
 
@@ -75,7 +75,7 @@ info "dataset layout OK: train=${train_classes} classes, val=${val_classes} clas
 export OPENTOME_SKIP_OPTIONAL_NLP=1
 export PYTHONPATH="${ROOT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 
-"${PYTHON_BIN}" - "${ROOT_DIR}" "${CONFIG}" "${NPROC_PER_NODE:-0}" <<'PY'
+"${PYTHON_BIN}" - "${ROOT_DIR}" "${CONFIG}" "${NPROC_PER_NODE:-0}" "${EXPECTED_WORLD_SIZE:-0}" <<'PY'
 import importlib.metadata as metadata
 import importlib.util
 import os
@@ -85,6 +85,9 @@ import sys
 root = Path(sys.argv[1])
 config_path = Path(sys.argv[2])
 requested_workers = int(sys.argv[3])
+expected_world_size = int(sys.argv[4])
+if expected_world_size < 0:
+    raise SystemExit(f"EXPECTED_WORLD_SIZE must be non-negative, got {expected_world_size}")
 
 import yaml
 import torch
@@ -162,10 +165,61 @@ model = config.get("model", "")
 if model not in {"deit_small_patch16_224", "mergenet_small_cls"}:
     raise SystemExit(f"unexpected handoff model: {model!r}")
 
+# Every paper protocol in this handoff is supervised from scratch, without a
+# teacher, and reports the EMA model. Missing distillation keys mean the parser
+# default of zero; a non-zero value is never accepted silently.
+paper_required = {
+    "pretrained": False,
+    "model_ema": True,
+    "distill_weight": 0.0,
+    "routing_distill_weight": 0.0,
+    "feat_distill_weight": 0.0,
+    "feat_distill_token_weight": 0.0,
+}
+paper_wrong = {}
+for key, expected_value in paper_required.items():
+    actual_value = config.get(key, 0.0 if "distill" in key else None)
+    if actual_value != expected_value:
+        paper_wrong[key] = (actual_value, expected_value)
+if paper_wrong:
+    raise SystemExit(f"config violates scratch/no-KD/EMA paper policy: {paper_wrong}")
+
+if config_path.name == "mergenet_l2_spatial_r3.yaml":
+    canonical = {
+        "model": "mergenet_small_cls",
+        "local_depth": 6,
+        "latent_depth": 6,
+        "lambda_local": 2.0,
+        "total_merge_latent": 0,
+        "dtem_window_size": 0,
+        "dtem_spatial_radius": 3.0,
+        "dtem_spatial_metric": "euclidean",
+        "dtem_spatial_backend": "sparse",
+        "dtem_train_grouping": "random_per_sample",
+        "dtem_eval_grouping": "alternating_per_layer_fast",
+        "local_block_window": 16,
+        "local_cls_global": True,
+        "soft_topk": True,
+        "soft_topk_aux_weight": 0.05,
+        "soft_topk_aux_start_epoch": 20,
+        "soft_topk_aux_ramp_epochs": 20,
+    }
+    canonical_wrong = {
+        key: (config.get(key), expected_value)
+        for key, expected_value in canonical.items()
+        if config.get(key) != expected_value
+    }
+    if canonical_wrong:
+        raise SystemExit(
+            "canonical R3 config drifted from the paper architecture: "
+            f"{canonical_wrong}"
+        )
+
 print(
     "[preflight] runtime OK: "
     f"torch={torch.__version__}, torchvision={torchvision.__version__}, "
-    f"timm={timm.__version__}, flash-attn={actual['flash-attn']}, visible_gpus={visible}"
+    f"timm={timm.__version__}, flash-attn={actual['flash-attn']}, "
+    f"visible_gpus={visible}, expected_world_size={expected_world_size or 'unspecified'}"
 )
 print(
     "[preflight] config OK: "
@@ -184,12 +238,20 @@ run_test() {
 
 info 'running test_launcher_guards.sh'
 bash "${ROOT_DIR}/tests/test_launcher_guards.sh"
+info 'running test_distributed_launcher_contract.sh'
+bash "${ROOT_DIR}/tests/test_distributed_launcher_contract.sh"
+info 'running test_submit_formal_matrix.sh'
+bash "${ROOT_DIR}/tests/test_submit_formal_matrix.sh"
+run_test "${ROOT_DIR}/tests/test_release_contract.py"
+run_test "${ROOT_DIR}/tests/test_resume_verifier_contract.py"
 run_test "${ROOT_DIR}/tests/test_imagefolder_loader.py"
 run_test "${ROOT_DIR}/tests/test_accumulation_schedule.py"
+run_test "${ROOT_DIR}/tests/test_dtem_spatial_mask.py"
 
 if [[ "${SKIP_GPU_TESTS:-0}" == "1" ]]; then
   warn 'GPU attention/model tests skipped; this result is NOT sufficient to start a long run'
 else
+  run_test "${ROOT_DIR}/tests/test_dtem_spatial_sparse.py"
   run_test "${ROOT_DIR}/tests/test_biased_local_attention.py"
   run_test "${ROOT_DIR}/tests/test_model_smoke.py"
 fi

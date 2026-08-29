@@ -1,70 +1,68 @@
-# MergeNet ImageNet 长训包源码清单
+# Source and artifact manifest
 
-## 来源与版本锚点
+This directory is the public, trimmed ImageNet training surface. It contains
+no dataset, checkpoint, optimizer state, training log, W&B cache, or private
+cluster configuration.
 
-- 上游项目：OpenToMe，Westlake University CAIRI AI Lab。
-- 上游许可：Apache License 2.0；原始源码版权头与完整 `LICENSE` 均保留。
-- 开发分支锚点：`mergenet_on_cifar_work`。
-- 最近的 Git 基线提交：`b6cd1b4ea76148127e30be4a650e0251fe757015`。
-- 交付标识：`imagenet_longtrain_v1`，整理日期 2026-08-09；论文规模预训练入口与报告口径更新于 2026-08-14。
+## Runtime
 
-该提交只用于追溯开发起点。交付包还包含在该基线之后完成并通过回归测试的 ImageNet 长训修复，因此它是一个经过裁剪的发布快照，不是上述提交的逐字节导出。最终交付仓库的提交 SHA 才是本包的完整内容标识。
-
-## 随包源码
-
-| 路径 | 用途 |
+| Path | Purpose |
 |---|---|
-| `opentome/__init__.py`, `opentome/version.py` | 最小包入口与上游版本信息。 |
-| `opentome/models/__init__.py` | MergeNet 模型导出；DeiT-S/8 对照由锁定的上游 timm 提供。 |
-| `opentome/models/mergenet/` | `mergenet_small_cls` 分类模型、4+8/6+6 几何及路由逻辑。 |
-| `opentome/timm/attention.py` | 通用 attention 辅助实现。 |
-| `opentome/timm/bias_local_attn.py` | 有偏/无偏局部 FlashAttention，显式支持 BHND/BNHD 布局并保证只缩放一次。 |
-| `opentome/timm/dtem.py` | DTEM 分组、合并与 `alternating_per_layer_fast` 路径。 |
-| `opentome/timm/tome.py` | timm 侧 token merge 接口。 |
-| `opentome/tome/tome.py` | merge/unmerge 与 source map 基础实现。 |
-| `opentome/utils/dataset_loader.py` | CIFAR/ImageFolder 数据入口；ImageNet 别名统一映射到 timm ImageFolder reader。 |
-| `opentome/utils/thetopk.py` | soft top-k 选择。 |
-| `trainer/classification/in1k_trainer.py` | ImageNet DDP/AMP、梯度累积、EMA、恢复、日志与 checkpoint 主入口。 |
+| `opentome/models/mergenet/model.py` | MN-L2-R3 model, local/latent encoders, recovery |
+| `opentome/timm/dtem.py` | true-grid adjacency, dense oracle, sparse score/transport |
+| `opentome/timm/bias_local_attn.py` | LocalBlock/FlashAttention support |
+| `opentome/tome/tome.py` | merge/unmerge and source-map primitives |
+| `trainer/classification/in1k_trainer.py` | DDP, AMP, accumulation, EMA, checkpoint/resume |
+| remaining `opentome/**/*.py` | required registrations and utilities |
 
-仅为维持 Python 包导入而存在的同级 `__init__.py` 也属于交付源码。
+The matched dense DeiT-S/8 baseline is provided by pinned timm 0.9.11.
 
-## 配置与运维入口
+## Protocol and launch surface
 
-| 路径 | 用途 |
+| Path | Purpose |
 |---|---|
-| `configs/deit_small_p8_baseline.yaml` | 300e DeiT-S/8 对照。 |
-| `configs/mergenet_lambda4.yaml` | 推荐主候选：p8、4+8、lambda=4、window 32、fast eval grouping。 |
-| `configs/mergenet_lambda2.yaml` | 保守回退：p8、6+6、lambda=2、window 16。 |
-| `scripts/pretrain_imagenet_300e.sh` | 论文规模 ImageNet-1K 主入口；固定选择 lambda4 canonical 300e 协议，并将执行委托给受审计 launcher。 |
-| `scripts/train_imagenet_300e.sh` | 无本机绝对路径的单机多卡 `torchrun` 启动器；负责批量/累积、resume，以及 checkpoint-safe 的输出目录保护。 |
-| `scripts/gpu_visibility.sh` | launcher 与独立 preflight 共用的 `GPUS` 合法性、去重及 `CUDA_VISIBLE_DEVICES` 映射。 |
-| `scripts/preflight_imagenet.sh` | 数据、版本、CUDA、FlashAttention、配置与五项回归测试门禁。 |
-| `environment.yml`, `requirements-lock.txt` | Python 3.10、Ninja 1.11.1、PyTorch 2.6/CUDA 12.4 与 CV 依赖锁。 |
-| `README.md`, `RELEASE_NOTES.md` | 学长交接说明与发布边界。 |
+| `configs/mergenet_l2_spatial_r3.yaml` | canonical paper model, seed 42 |
+| `configs/deit_small_p8_baseline.yaml` | matched no-merge baseline |
+| `configs/formal/` | exact 10-run main matrix |
+| `configs/ablations/` | radius/global/flat locality controls |
+| `configs/mergenet_lambda{2,4}.yaml` | legacy flat-window configs for archival reports only |
+| `scripts/materialize_experiment_matrix.py` | deterministic config generator/checker |
+| `scripts/preflight_imagenet.sh` | dataset/runtime/config/model/spatial gates |
+| `scripts/pretrain_imagenet_300e.sh` | canonical R3 entrypoint |
+| `scripts/train_imagenet_300e.sh` | guarded torchrun launcher |
+| `scripts/pretrain_imagenet_slurm.sbatch` | one-launcher-per-node Slurm template |
+| `scripts/submit_formal_matrix_slurm.sh` | dry-run-by-default 10-job submitter |
+| `scripts/verify_resume_checkpoint.py` | full-state/type/topology resume gate |
+| `docs/PRETRAINING.md` | single-/multi-node operational protocol |
+| `COAUTHOR_32GPU_HANDOFF.zh-CN.md` | exact 4×8-GPU waves, ETA, recovery, and delivery gate |
+| `docs/EXTERNAL_BASELINE_POSITIONING.md` | primary-source comparison and claim boundary |
+| `docs/MergeNet_32GPU_paper_briefing.zh-CN.pptx` | collaborator-facing evidence and training briefing |
+| `docs/MergeNet_32GPU_paper_briefing.zh-CN.js` | editable PptxGenJS authoring source for the briefing |
 
-## 回归测试
+## Tests
 
-| 路径 | 覆盖范围 |
-|---|---|
-| `tests/test_launcher_guards.sh` | launcher dry-run；拒绝未审计覆盖；验证独立 preflight GPU 映射，以及 log-only 例外和 scratch/auto checkpoint artifact 拒绝。 |
-| `tests/test_imagefolder_loader.py` | 构造真实临时 `train/val` ImageFolder，并走交付数据加载路径。 |
-| `tests/test_accumulation_schedule.py` | 完整/尾部梯度累积组、更新编号，以及 host/prefetcher Mixup active 判定。 |
-| `tests/test_biased_local_attention.py` | CUDA + FlashAttention 的 BHND/BNHD 前后向 parity、局部性与 DTEM 调用约定。 |
-| `tests/test_model_smoke.py` | MergeNet CUDA 小图前向、反向、所有已产生梯度的有限性、保留 token 数，并断言 canonical 模块树不含 `DTEMAttention`/不调用 biased 兼容路径。 |
+- `test_release_contract.py`: public factory, canonical config, and matrix.
+- `test_dtem_spatial_mask.py`: 2-D adjacency/mask semantics and boundaries.
+- `test_dtem_spatial_sparse.py`: dense/sparse forward, backward, and transport.
+- `test_model_smoke.py`: real model forward/backward and token budget.
+- `test_distributed_launcher_contract.sh`: topology, completion, and resume
+  dispatch without requiring a GPU.
+- `test_submit_formal_matrix.sh`: exact config/run/job-name Slurm routing.
+- `test_resume_verifier_contract.py`: checkpoint identity and type gates.
+- remaining tests: launcher guards, accumulation, ImageFolder, and LocalBlock
+  attention behavior.
 
-## 有意排除
+## Included evidence assets
 
-交付包不包含以下开发期内容：
+`docs/assets/` contains only aggregate charts rendered from the completed
+formal CIFAR mechanism study. It contains no dataset images or thumbnails,
+checkpoint, host path, process identifier, or GPU identifier.
 
-- ImageNet/CIFAR 数据、checkpoint、optimizer state、训练日志、W&B 缓存和 `work_dirs`；
-- 历史消融模型、旧启动脚本、benchmark 原始输出和可视化中间产物；
-- NLP 模型、tokenizer、LM trainer 及其依赖；
-- 开发工作树的嵌套 `.git`、远端配置、个人路径和凭据；
-- `__pycache__`、`.pytest_cache` 等可再生缓存（已由 `.gitignore` 排除）。
+## Excluded
 
-这些排除项不影响三份配置对应的 ImageNet 分类训练。发布前可用以下命令确认 Git 将要纳入的内容：
+- data, checkpoints, recovery files, results databases, and work directories;
+- experiment supervisors and machine-specific campaign state;
+- NLP code and unrelated research branches;
+- credentials, remotes, nested Git metadata, caches, and editor settings.
 
-```bash
-git status --short -- deliverables/imagenet_longtrain_v1
-git ls-files deliverables/imagenet_longtrain_v1
-```
+Apache-2.0 licensing and upstream source notices are retained.
